@@ -2158,6 +2158,23 @@ try {
   $big = New-SebEscrow -DataKey $dek -Passphrase 'a long enough passphrase' -RecoveryKey $rk
   Assert ($big.Iterations -eq 600000) 'the default is 600,000 PBKDF2 rounds'
 
+  # ---- ENC-2a. the passphrase KEK is STANDARD PBKDF2, pinned to a known-answer vector ----
+  # ENC-2 above only proves the passphrase KEK agrees with itself in one process. A regression
+  # that derived a self-consistent but NON-standard key - e.g. the passphrase bound to a
+  # byte[]/char[] overload of Rfc2898DeriveBytes by PowerShell coercion instead of the standard
+  # string path - would still wrap and unwrap here, pass every test above, and record
+  # Kdf='PBKDF2-SHA256' in the escrow, yet be undecryptable on the DR machine. Pin the
+  # derivation to a published vector so it cannot silently drift. Vector: RFC 7914 section 11
+  # (PBKDF2-HMAC-SHA256, 'passwordPASSWORDpassword', salt ASCII 'saltSALT..salt', 4096, 32 bytes).
+  $katSalt = [System.Text.Encoding]::ASCII.GetBytes('saltSALTsaltSALTsaltSALTsaltSALTsalt')
+  $katKey = Get-SebPassphraseKek -Passphrase 'passwordPASSWORDpassword' -Salt $katSalt -Iterations 4096
+  $katHex = ($katKey | ForEach-Object { $_.ToString('x2') }) -join ''
+  Assert ($katKey.Length -eq 32) 'the passphrase KEK is a 32-byte key'
+  Assert ($katHex -eq '348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1') "the passphrase KEK is standard PBKDF2-HMAC-SHA256 (RFC 7914 section 11 vector), so a set encrypted here opens on any other machine; got $katHex"
+  $katOff = Get-SebPassphraseKek -Passphrase 'passwordPASSWORDpassword' -Salt $katSalt -Iterations 4097
+  $katOffHex = ($katOff | ForEach-Object { $_.ToString('x2') }) -join ''
+  Assert ($katOffHex -ne '348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1') 'a key derived with other parameters does not match the vector (the known-answer check actually distinguishes, so it would fail on a drifted derivation)'
+
   # ---- ENC-3. the pipeline: publish names, and back through restore ------------------
   $facts = [pscustomobject]@{ Kind = 'full'; FirstLSN = [decimal]1; LastLSN = [decimal]2; DatabaseBackupLSN = [decimal]0; CheckpointLSN = [decimal]1; Finish = [datetime]'2026-09-25 01:00' }
   $reader = { param($c, $f, $k) $facts }
