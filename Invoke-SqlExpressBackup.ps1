@@ -750,9 +750,9 @@ $script:SebEncHeaderLength = 40   # magic 8 + key id 16 + IV 16
 # 4.7.2: CryptoStream's leaveOpen constructor (Protect-/Unprotect-SebFile) and
 # Rfc2898DeriveBytes' HashAlgorithmName constructor (Get-SebPassphraseKek). The rest of this
 # tool needs only 4.x, so a host can run all of it and still lack them - and the first sign
-# would be a MissingMethodException in the middle of a restore, after the key was typed. Every
+# would be a constructor-not-found error in the middle of a restore, after the key was typed. Every
 # path that touches encryption therefore asks Assert-SebDotNet first; a host that never turns
-# encryption on is never asked. 461808 is the Release value 4.7.2 writes to NDP\v4\Full.
+# encryption on is never asked. 461808 is the lowest Release 4.7.2 writes to NDP\v4\Full (461814 on some OS builds; the -ge test admits both).
 $script:SebMinDotNetRelease = 461808
 
 # The Release DWORD under NDP\v4\Full, or $null when the key or the value is not there.
@@ -2994,7 +2994,7 @@ function Resolve-SebRestoreSource {
   $current = $File
   if ($current -like '*.enc') {
     # Decrypt (verify first) into the SQL-readable folder, then carry on with what was inside.
-    # Ask the platform first: below .NET 4.7.2 the decrypt dies in a MissingMethodException, and
+    # Ask the platform first: below .NET 4.7.2 the decrypt dies with a constructor-not-found error, and
     # the operator of the host being rebuilt should hear why before any key is read.
     Assert-SebDotNet
     if ($null -eq $Keyring) {

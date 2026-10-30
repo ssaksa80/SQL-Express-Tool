@@ -311,8 +311,8 @@ This ships a tool that runs as SYSTEM and holds a database credential, so:
   **Backup encryption needs .NET Framework 4.7.2 or later** (registry `Release` 461808
   or higher). Windows 10 1803 / Server 2019 and newer ship it; Server 2016 and earlier
   Windows 10 builds need the 4.8 (or 4.7.2) installer first. The engine checks before it
-  sets up or imports a key, takes an encrypted backup, or restores one, and says which
-  version it found; a host that never turns encryption on is not asked.
+  sets up or imports a key, takes an encrypted backup, or restores one, and reports the
+  Release number it found; a host that never turns encryption on is not asked.
 - SQL Server Express (or any edition) **on the same host**. This is not a remote
   backup tool: instance discovery reads the local registry, and staging has to be a
   local path the SQL *service account* can write, because the engine creates the

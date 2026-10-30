@@ -2104,16 +2104,16 @@ try {
   # CryptoStream's leaveOpen constructor (the file cipher) and Rfc2898DeriveBytes' HashAlgorithmName
   # constructor (the passphrase KDF) first shipped in .NET Framework 4.7.2, Release 461808, while
   # the rest of the tool needs only 4.x. A recovery host older than that has to hear so before it
-  # imports a key - not as a MissingMethodException halfway through a restore.
+  # imports a key - not as a constructor-not-found error halfway through a restore.
   $threw = $false; try { Assert-SebDotNet -ReleaseReader { 400000 } } catch { $threw = $true }
   Assert $threw 'preflight rejects .NET below 4.7.2 (Release 400000)'
   $threw = $false; try { Assert-SebDotNet -ReleaseReader { $null } } catch { $threw = $true }
   Assert $threw 'preflight rejects a missing .NET Release key'
   $ok = $true; try { Assert-SebDotNet -ReleaseReader { 461808 } } catch { $ok = $false }
   Assert $ok 'preflight passes at exactly 4.7.2 (Release 461808)'
-  # The two rejections above are vacuous on their own: a function that does not exist throws as
-  # well (CommandNotFoundException), so they pass before any code is written. These read the
-  # message, which only the real preflight can produce, and pin the floor from both sides.
+  # The two $threw rejections above are weak on their own: any undefined command throws too,
+  # so a bare it-threw check cannot tell the real preflight from a typo. These read the message,
+  # which only the real preflight produces, and pin the floor from both sides of 461808.
   $msg = ''; try { Assert-SebDotNet -ReleaseReader { 400000 } } catch { $msg = $_.Exception.Message }
   Assert ($msg -like '*.NET Framework 4.7.2 or later*' -and $msg -like '*Release=400000*') "a refusal names what is needed and the Release it found ($msg)"
   $msg = ''; try { Assert-SebDotNet -ReleaseReader { $null } } catch { $msg = $_.Exception.Message }
