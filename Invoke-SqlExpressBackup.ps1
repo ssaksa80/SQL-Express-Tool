@@ -746,6 +746,32 @@ function Unprotect-SebSecureString {
 $script:SebEncMagic = 'SEBENC01'
 $script:SebEncHeaderLength = 40   # magic 8 + key id 16 + IV 16
 
+# The platform floor. Two members the encryption stands on first shipped in .NET Framework
+# 4.7.2: CryptoStream's leaveOpen constructor (Protect-/Unprotect-SebFile) and
+# Rfc2898DeriveBytes' HashAlgorithmName constructor (Get-SebPassphraseKek). The rest of this
+# tool needs only 4.x, so a host can run all of it and still lack them - and the first sign
+# would be a MissingMethodException in the middle of a restore, after the key was typed. Every
+# path that touches encryption therefore asks Assert-SebDotNet first; a host that never turns
+# encryption on is never asked. 461808 is the Release value 4.7.2 writes to NDP\v4\Full.
+$script:SebMinDotNetRelease = 461808
+
+# The Release DWORD under NDP\v4\Full, or $null when the key or the value is not there.
+function Get-SebDotNetRelease {
+  try { return (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -Name 'Release' -ErrorAction Stop).Release }
+  catch { return $null }
+}
+
+# The reader is injected so the suite can put a host on either side of the floor.
+function Assert-SebDotNet {
+  param([scriptblock]$ReleaseReader)
+  if (-not $ReleaseReader) { $ReleaseReader = { Get-SebDotNetRelease } }
+  $release = & $ReleaseReader
+  if ($null -ne $release -and [int]$release -ge $script:SebMinDotNetRelease) { return }
+  $found = 'none'
+  if ($null -ne $release) { $found = [string]$release }
+  throw ('encryption needs .NET Framework 4.7.2 or later (found Release={0}); install it before setting up or restoring encrypted backups' -f $found)
+}
+
 # The first 8 bytes of SHA-256 of the key, in hex: names a key in every file header, so
 # the right one is found in the keyring instead of guessed.
 function Get-SebKeyId {
@@ -2968,6 +2994,9 @@ function Resolve-SebRestoreSource {
   $current = $File
   if ($current -like '*.enc') {
     # Decrypt (verify first) into the SQL-readable folder, then carry on with what was inside.
+    # Ask the platform first: below .NET 4.7.2 the decrypt dies in a MissingMethodException, and
+    # the operator of the host being rebuilt should hear why before any key is read.
+    Assert-SebDotNet
     if ($null -eq $Keyring) {
       try { $Keyring = Read-SebKeyring }
       catch { throw ('{0} is encrypted, and the keys are readable only by administrators - run this from an elevated console' -f (Split-Path -Leaf $File)) }
@@ -3512,6 +3541,7 @@ function Invoke-SebPass {
   $encryptKey = $null
   $escrowOnShare = $true
   if ($encrypt) {
+    Assert-SebDotNet
     $encryptKey = Get-SebActiveEncryptionKey -Config $Config
     # The escrow is how a rebuilt server gets these backups back; keep it beside them.
     $escrowOnShare = Sync-SebEscrowToShare -Config $Config
@@ -6196,6 +6226,7 @@ try {
     Write-Host (ConvertTo-Json @{ Ok = $true; Fetched = $n; Destination = $Destination } -Compress)
   }
   elseif ($SetupEncryption) {
+    Assert-SebDotNet   # -RotateKey is a modifier of this mode; either way a key is made, so ask first
     Assert-SebElevated -Mode 'SetupEncryption'
     $config = Read-SebConfig
     $existingId = ''
@@ -6246,6 +6277,7 @@ try {
     [System.Array]::Clear($dataKey, 0, $dataKey.Length); [System.Array]::Clear($recovery, 0, $recovery.Length)
   }
   elseif ($ImportEncryptionKey) {
+    Assert-SebDotNet
     Assert-SebElevated -Mode 'ImportEncryptionKey'
     $files = @()
     if (-not [string]::IsNullOrWhiteSpace($EncryptionKeyFile)) { $files = @(Get-Item -LiteralPath $EncryptionKeyFile) }
@@ -6461,7 +6493,7 @@ try {
     if ($config.PSObject.Properties['CompressBackups']) { $compress = [bool]$config.CompressBackups }
     $encrypt = ($config.PSObject.Properties['EncryptBackups'] -and [bool]$config.EncryptBackups)
     $encryptKey = $null
-    if ($encrypt) { $encryptKey = Get-SebActiveEncryptionKey -Config $config }
+    if ($encrypt) { Assert-SebDotNet; $encryptKey = Get-SebActiveEncryptionKey -Config $config }
 
     $password = $null
     $connection = $null

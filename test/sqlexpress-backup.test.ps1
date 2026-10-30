@@ -2100,6 +2100,36 @@ finally { Stop-FakeS3 $nolock; Remove-Item -LiteralPath $offRoot -Recurse -Force
 $encRoot = Join-Path $env:TEMP ('seb-enc-' + [Guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $encRoot -Force)
 try {
+  # ---- ENC-0. the .NET Framework 4.7.2 preflight -------------------------------------------
+  # CryptoStream's leaveOpen constructor (the file cipher) and Rfc2898DeriveBytes' HashAlgorithmName
+  # constructor (the passphrase KDF) first shipped in .NET Framework 4.7.2, Release 461808, while
+  # the rest of the tool needs only 4.x. A recovery host older than that has to hear so before it
+  # imports a key - not as a MissingMethodException halfway through a restore.
+  $threw = $false; try { Assert-SebDotNet -ReleaseReader { 400000 } } catch { $threw = $true }
+  Assert $threw 'preflight rejects .NET below 4.7.2 (Release 400000)'
+  $threw = $false; try { Assert-SebDotNet -ReleaseReader { $null } } catch { $threw = $true }
+  Assert $threw 'preflight rejects a missing .NET Release key'
+  $ok = $true; try { Assert-SebDotNet -ReleaseReader { 461808 } } catch { $ok = $false }
+  Assert $ok 'preflight passes at exactly 4.7.2 (Release 461808)'
+  # The two rejections above are vacuous on their own: a function that does not exist throws as
+  # well (CommandNotFoundException), so they pass before any code is written. These read the
+  # message, which only the real preflight can produce, and pin the floor from both sides.
+  $msg = ''; try { Assert-SebDotNet -ReleaseReader { 400000 } } catch { $msg = $_.Exception.Message }
+  Assert ($msg -like '*.NET Framework 4.7.2 or later*' -and $msg -like '*Release=400000*') "a refusal names what is needed and the Release it found ($msg)"
+  $msg = ''; try { Assert-SebDotNet -ReleaseReader { $null } } catch { $msg = $_.Exception.Message }
+  Assert ($msg -like '*.NET Framework 4.7.2 or later*' -and $msg -like '*Release=none*') "and a host with no Release key at all is reported as none ($msg)"
+  $msg = ''; try { Assert-SebDotNet -ReleaseReader { 461807 } } catch { $msg = $_.Exception.Message }
+  Assert ($msg -like '*Release=461807*') 'one Release short of 4.7.2 (461807) is still refused'
+  $ok = $true; try { Assert-SebDotNet -ReleaseReader { 533509 } } catch { $ok = $false }
+  Assert $ok 'a newer .NET Framework passes too (4.8.1, Release 533509)'
+  # The real read must be exactly what the registry holds - a mistyped key would read as "no .NET"
+  # and refuse every host - and with no reader given, this host's own value decides.
+  $direct = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -Name 'Release' -ErrorAction SilentlyContinue).Release
+  Assert ((Get-SebDotNetRelease) -eq $direct) "the default reader gives the registry's NDP\v4\Full Release ($direct)"
+  $msg = ''; try { Assert-SebDotNet } catch { $msg = $_.Exception.Message }
+  if ($null -ne $direct -and $direct -ge 461808) { Assert ($msg -eq '') "with no reader given, this host (Release $direct) passes" }
+  else { Assert ($msg -like '*4.7.2*') "with no reader given, this host (Release $direct) is refused" }
+
   # ---- ENC-1. the file format: round trip, and nothing tampered gets through -----------
   $dek = New-SebRandomBytes 32
   $ring = @{ (Get-SebKeyId $dek) = $dek }
@@ -2196,6 +2226,43 @@ try {
   Assert ($merged.SharePath -eq '\\new') 'setup''s own values win'
   Assert ($merged.AlertEmailTo -eq 'ops@x.test' -and $merged.ActiveKeyId -eq 'abc' -and $merged.EncryptBackups -eq $true) 'alerting and the encryption key survive a reconfigure'
   Assert ($merged.CreatedUtc -eq 'first') 'and the host keeps its original creation time (the watchdog''s baseline)'
+
+  # ---- ENC-6. every path that touches encryption asks the preflight first ------------------
+  # An old host is faked by shadowing the registry read (the preflight itself runs for real); the
+  # real read is always put back.
+  $pfKey = New-SebRandomBytes 32
+  $pfRing = @{ (Get-SebKeyId $pfKey) = $pfKey }
+  $pfBak = Join-Path $encRoot 'pf.bak'
+  [IO.File]::WriteAllBytes($pfBak, [byte[]](1..200))
+  Protect-SebFile -Source $pfBak -Destination "$pfBak.enc" -Key $pfKey
+  Compress-SebFile -Source $pfBak -Destination "$pfBak.zip"
+  $pfRead = ${function:Get-SebDotNetRelease}
+  $pfConfigDir = $script:SebConfigDir
+  try {
+    ${function:Get-SebDotNetRelease} = { 400000 }   # a host below 4.7.2 (between 4.6.2 and 4.7)
+    $msg = ''; try { [void](Resolve-SebRestoreSource -File "$pfBak.enc" -StagingDir (Join-Path $encRoot 'pf-enc') -Keyring $pfRing) } catch { $msg = $_.Exception.Message }
+    Assert ($msg -like '*4.7.2*Release=400000*') "restoring an encrypted set on an old host says why ($msg)"
+    Assert (-not (Test-Path -LiteralPath (Join-Path $encRoot 'pf-enc\pf.bak'))) '  and decrypts nothing first'
+    $pfGot = Resolve-SebRestoreSource -File "$pfBak.zip" -StagingDir (Join-Path $encRoot 'pf-zip')
+    Assert ((Get-FileHash -LiteralPath $pfGot).Hash -eq (Get-FileHash -LiteralPath $pfBak).Hash) 'a zipped, unencrypted set still restores on an old host - the floor is only for encryption'
+    # The data pass needs SQL, but with encryption on it must refuse before a key is read or a
+    # connection is opened. The config folder is pointed at a scratch one so no real state is read.
+    $script:SebConfigDir = Join-Path $encRoot 'pf-config'
+    $pfStage = Join-Path $encRoot 'pf-stage'; [void](New-Item -ItemType Directory -Path $pfStage -Force)
+    $pfCfg = [pscustomobject]@{ RecoveryMode = 'Simple'; StagingPath = $pfStage; SharePath = (Join-Path $encRoot 'pf-share'); InstanceName = 'I'; NoHashVerify = $false; EncryptBackups = $true }
+    $msg = ''; try { [void](Invoke-SebPass -Config $pfCfg) } catch { $msg = $_.Exception.Message }
+    Assert ($msg -like '*4.7.2*Release=400000*') "the data pass with encryption on refuses an old host before it reads a key or opens SQL ($msg)"
+  }
+  finally { ${function:Get-SebDotNetRelease} = $pfRead; $script:SebConfigDir = $pfConfigDir }
+  # The CLI handlers run only as a whole script (elevated, against the real config), which a unit
+  # suite cannot do. What it can pin is the order that matters: the preflight before any key work.
+  $pfAst = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$null)
+  $pfClauses = @($pfAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] }, $true) | ForEach-Object { $_.Clauses })
+  foreach ($pfCase in @(@('SetupEncryption', 'New-SebEscrow'), @('ImportEncryptionKey', 'Open-SebEscrow'), @('BackupLog', 'Get-SebActiveEncryptionKey'))) {
+    $pfBody = ($pfClauses | Where-Object { $_.Item1.Extent.Text -eq ('$' + $pfCase[0]) } | Select-Object -First 1).Item2.Extent.Text
+    $pfAt = $pfBody.IndexOf('Assert-SebDotNet'); $pfKeyAt = $pfBody.IndexOf($pfCase[1])
+    Assert ($pfAt -ge 0 -and $pfAt -lt $pfKeyAt) "-$($pfCase[0]) runs the preflight before it touches a key"
+  }
 }
 finally { Remove-Item -LiteralPath $encRoot -Recurse -Force -ErrorAction SilentlyContinue }
 
