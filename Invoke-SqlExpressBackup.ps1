@@ -939,8 +939,17 @@ function ConvertFrom-SebRecoveryKey {
   return , $b
 }
 
+# The most PBKDF2 rounds an escrow may ask for; new escrows use 600,000. The count is read back from a
+# file on the share, so it is untrusted: Open-SebEscrow refuses anything above this BEFORE deriving.
+$script:SebEscrowMaxIterations = 10000000
+
+# -NormalizeNfc: one visible passphrase can be typed as different code points (an accented letter as one
+# character, or as a base letter plus a combining mark) and those derive different keys. Version 2
+# escrows normalize to FormC before deriving; Version 1 escrows were derived as typed, so they are
+# opened without it.
 function Get-SebPassphraseKek {
-  param([string]$Passphrase, [byte[]]$Salt, [int]$Iterations)
+  param([string]$Passphrase, [byte[]]$Salt, [int]$Iterations, [switch]$NormalizeNfc)
+  if ($NormalizeNfc) { $Passphrase = $Passphrase.Normalize([System.Text.NormalizationForm]::FormC) }
   $kdf = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($Passphrase, $Salt, $Iterations, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
   try { return , $kdf.GetBytes(32) } finally { $kdf.Dispose() }
 }
@@ -963,11 +972,12 @@ function New-SebEscrow {
   param([byte[]]$DataKey, [string]$Passphrase, [byte[]]$RecoveryKey, [int]$Iterations = 600000, [string]$HostName = $env:COMPUTERNAME, [string]$InstanceLabel = '')
   Test-SebPassphrase $Passphrase
   $salt = New-SebRandomBytes 16
-  $pk = Get-SebPassphraseKek -Passphrase $Passphrase -Salt $salt -Iterations $Iterations
+  $pk = Get-SebPassphraseKek -Passphrase $Passphrase -Salt $salt -Iterations $Iterations -NormalizeNfc
   $rk = Get-SebRecoveryKek -RecoveryKey $RecoveryKey
   try {
     return [pscustomobject]@{
-      Version = 1; KeyId = (Get-SebKeyId $DataKey); Kdf = 'PBKDF2-SHA256'; Iterations = $Iterations
+      # Version 2: the passphrase was normalized (NFC) before it was stretched. Version 1 used it as typed.
+      Version = 2; KeyId = (Get-SebKeyId $DataKey); Kdf = 'PBKDF2-SHA256'; Iterations = $Iterations
       Salt = [Convert]::ToBase64String($salt)
       PassphraseWrapped = (Protect-SebBytes -Plain $DataKey -Master $pk)
       RecoveryWrapped = (Protect-SebBytes -Plain $DataKey -Master $rk)
@@ -985,7 +995,19 @@ function Open-SebEscrow {
   $kek = $null
   $blob = ''
   if ($RecoveryKey -ne '') { $kek = Get-SebRecoveryKek -RecoveryKey (ConvertFrom-SebRecoveryKey $RecoveryKey); $blob = [string]$Escrow.RecoveryWrapped }
-  elseif ($Passphrase -ne '') { $kek = Get-SebPassphraseKek -Passphrase $Passphrase -Salt ([Convert]::FromBase64String([string]$Escrow.Salt)) -Iterations ([int]$Escrow.Iterations); $blob = [string]$Escrow.PassphraseWrapped }
+  elseif ($Passphrase -ne '') {
+    # The escrow is read back from the share, so its iteration count is untrusted: a tampered 2^31-1 would
+    # keep the derivation busy for hours (a denial of service - a wrong key still fails the HMAC). Refused
+    # here, BEFORE anything is derived. Only this branch uses the count; the recovery key does not, so a
+    # damaged count cannot lock that out.
+    if ([double]$Escrow.Iterations -gt $script:SebEscrowMaxIterations) {
+      throw ('escrow iteration count {0} is outside the accepted range (max {1}) - it may be corrupt or tampered' -f $Escrow.Iterations, $script:SebEscrowMaxIterations)
+    }
+    # Version 1 derived from the passphrase exactly as typed; Version 2 and later normalize it first.
+    $normalize = ($null -ne $Escrow.Version -and [int]$Escrow.Version -ge 2)
+    $kek = Get-SebPassphraseKek -Passphrase $Passphrase -Salt ([Convert]::FromBase64String([string]$Escrow.Salt)) -Iterations ([int]$Escrow.Iterations) -NormalizeNfc:$normalize
+    $blob = [string]$Escrow.PassphraseWrapped
+  }
   else { throw 'give the passphrase or the recovery key' }
   try {
     try { $key = [byte[]](Unprotect-SebBytes -Blob $blob -Master $kek) }

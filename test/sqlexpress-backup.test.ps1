@@ -2188,6 +2188,75 @@ try {
   $big = New-SebEscrow -DataKey $dek -Passphrase 'a long enough passphrase' -RecoveryKey $rk
   Assert ($big.Iterations -eq 600000) 'the default is 600,000 PBKDF2 rounds'
 
+  # ---- ENC-2a. escrow hardening: Version 2, the iteration ceiling, NFC passphrases -----------
+  Assert ($big.Version -eq 2) 'a new escrow is Version 2'
+
+  # The escrow is read back from the share, so how many PBKDF2 rounds to run is untrusted input: a
+  # tampered 2^31-1 would keep the derivation busy for hours (a denial of service, never a way in - a
+  # wrong key still fails the HMAC). The refusal has to come BEFORE any derivation, which the real
+  # derivation cannot show, so it is stood in for and counted. That also turns a regression into an
+  # immediate failure instead of an hours-long hang of this suite.
+  $kdfSeen = New-Object System.Collections.ArrayList
+  $kdfReal = ${function:Get-SebPassphraseKek}
+  try {
+    ${function:Get-SebPassphraseKek} = { param([string]$Passphrase, [byte[]]$Salt, [int]$Iterations, [switch]$NormalizeNfc) [void]$kdfSeen.Add($Iterations); , (New-Object byte[] 32) }
+    $tampered = $big.PSObject.Copy(); $tampered.Iterations = 2147483647
+    $msg = ''; try { [void](Open-SebEscrow -Escrow $tampered -Passphrase 'a long enough passphrase') } catch { $msg = $_.Exception.Message }
+    Assert ($msg -match 'range|iteration') 'an escrow with 2^31-1 iterations is rejected, not derived'
+    Assert ($msg -ceq 'escrow iteration count 2147483647 is outside the accepted range (max 10000000) - it may be corrupt or tampered') "  with a message that names the count and the limit ($msg)"
+    Assert ($kdfSeen.Count -eq 0) '  and nothing was derived first'
+    $kdfSeen.Clear(); $tampered.Iterations = 10000001
+    $msg = ''; try { [void](Open-SebEscrow -Escrow $tampered -Passphrase 'a long enough passphrase') } catch { $msg = $_.Exception.Message }
+    Assert ($msg -like '*iteration count 10000001 is outside the accepted range*' -and $kdfSeen.Count -eq 0) 'one round over the ceiling (10,000,001) is rejected too'
+    $kdfSeen.Clear(); $tampered.Iterations = 10000000
+    $msg = ''; try { [void](Open-SebEscrow -Escrow $tampered -Passphrase 'a long enough passphrase') } catch { $msg = $_.Exception.Message }
+    Assert ($kdfSeen.Count -eq 1 -and $kdfSeen[0] -eq 10000000 -and $msg -like '*does not open*') 'and exactly the ceiling (10,000,000) is let through to the derivation'
+  }
+  finally { ${function:Get-SebPassphraseKek} = $kdfReal }
+  $tampered.Iterations = 2147483647
+  Assert ((Get-SebKeyId (Open-SebEscrow -Escrow $tampered -RecoveryKey $rkText)) -eq (Get-SebKeyId $dek)) 'a damaged iteration count does not lock out the recovery key, which never uses it'
+
+  # The same visible passphrase can reach the escrow as different code points: an accented letter as one
+  # character, or as a base letter plus a combining mark (what some keyboards and input methods send).
+  # They look alike and derive different keys, so a passphrase that worked when it was set could fail on
+  # the rebuilt server. Version 2 normalizes to FormC before deriving; Version 1 never did and must keep
+  # opening exactly as it was written.
+  $nfc = [string]([char]0x00E9 + '-key-passphrase')
+  $nfd = $nfc.Normalize([System.Text.NormalizationForm]::FormD)
+  # -eq cannot tell these apart (PowerShell compares strings culture-sensitively and calls the two
+  # spellings equal), so the precondition is checked ordinally: without it the tests below could pass
+  # on two identical strings.
+  Assert (-not [string]::Equals($nfc, $nfd, [System.StringComparison]::Ordinal) -and $nfc.Length -eq 16 -and $nfd.Length -eq 17) 'the two spellings of the test passphrase are different code points'
+  $nfSalt = New-SebRandomBytes 16
+  $kComposed = Get-SebPassphraseKek -Passphrase $nfc -Salt $nfSalt -Iterations 1000
+  $kAsTyped = Get-SebPassphraseKek -Passphrase $nfd -Salt $nfSalt -Iterations 1000
+  $kNormalized = Get-SebPassphraseKek -Passphrase $nfd -Salt $nfSalt -Iterations 1000 -NormalizeNfc
+  Assert ([Convert]::ToBase64String($kAsTyped) -cne [Convert]::ToBase64String($kComposed)) 'derived as typed, the two spellings give different keys'
+  Assert ([Convert]::ToBase64String($kNormalized) -ceq [Convert]::ToBase64String($kComposed)) '-NormalizeNfc makes the decomposed spelling derive the composed one''s key'
+  # Canonical composition only (FormC), not compatibility folding (FormKC): the fi ligature stays itself.
+  $ligature = [string][char]0xFB01 + '-key-passphrase'
+  Assert ([Convert]::ToBase64String((Get-SebPassphraseKek -Passphrase $ligature -Salt $nfSalt -Iterations 1000 -NormalizeNfc)) -ceq [Convert]::ToBase64String((Get-SebPassphraseKek -Passphrase $ligature -Salt $nfSalt -Iterations 1000))) '  and it is composition only: a compatibility character such as the fi ligature is left as it is'
+  $escNfc = New-SebEscrow -DataKey $dek -Passphrase $nfc -RecoveryKey $rk
+  Assert ((Get-SebKeyId (Open-SebEscrow -Escrow $escNfc -Passphrase $nfd)) -eq (Get-SebKeyId $dek)) 'an NFD-typed passphrase opens an NFC Version 2 escrow'
+  $escNfd = New-SebEscrow -DataKey $dek -Passphrase $nfd -RecoveryKey $rk -Iterations 2000
+  Assert ((Get-SebKeyId (Open-SebEscrow -Escrow $escNfd -Passphrase $nfc)) -eq (Get-SebKeyId $dek)) 'and an NFC-typed one opens an escrow made from the NFD spelling (new escrows normalize too)'
+
+  # A Version 1 escrow exactly as the shipped code wrote it - frozen here rather than rebuilt with the code
+  # under test, so it cannot drift along with it. Its passphrase was typed in the decomposed spelling and
+  # derived as typed.
+  $escV1 = [pscustomobject]@{
+    Version = 1; KeyId = '4fbe554e4e2a931a'; Kdf = 'PBKDF2-SHA256'; Iterations = 2000
+    Salt = 'PIRzjK4NHMevIltJwe9GrA=='
+    PassphraseWrapped = 'AfmphAPNsxTgGDRtJmF2li+XNO9woC7lPSDIvJv1X/b9AFOhQD9fLPhDDekFn3eG2QxZbQZyvjS8F1VSMYXlPQE+HDcLZTrgZX+ywPj4/rY+ouIBdMrvIm1A5MBdVoZehA=='
+    RecoveryWrapped = 'AYQxT0bsxOfbaGbuupbbK0FsaqLIXRNawGrf9bPQbuURcsF6Y7fXKPEvLWejqjr8gl5xDrg4F1USsjKXFnH0Qbxja34geGshx9kSVWBG0Oe8IkAErFbRweUa5NnZO5pwrw=='
+    CreatedUtc = '2026-10-31T11:48:00.5949514Z'; Host = 'LEGACYHOST'; Instance = 'SQLEXPRESS'
+  }
+  Assert ((Get-SebKeyId (Open-SebEscrow -Escrow $escV1 -Passphrase $nfd)) -eq '4fbe554e4e2a931a') 'a Version 1 escrow still opens with its passphrase exactly as it was typed'
+  $escNoVersion = $escV1 | Select-Object -Property * -ExcludeProperty Version
+  Assert ((Get-SebKeyId (Open-SebEscrow -Escrow $escNoVersion -Passphrase $nfd)) -eq '4fbe554e4e2a931a') '  and so does one with no Version at all: only Version 2 and later is normalized'
+  $msg = ''; try { [void](Open-SebEscrow -Escrow $escV1 -Passphrase $nfc) } catch { $msg = $_.Exception.Message }
+  Assert ($msg -like '*does not open*') '  and is not normalized: the composed spelling of that passphrase does not open it'
+
   # ---- ENC-3. the pipeline: publish names, and back through restore ------------------
   $facts = [pscustomobject]@{ Kind = 'full'; FirstLSN = [decimal]1; LastLSN = [decimal]2; DatabaseBackupLSN = [decimal]0; CheckpointLSN = [decimal]1; Finish = [datetime]'2026-09-25 01:00' }
   $reader = { param($c, $f, $k) $facts }
