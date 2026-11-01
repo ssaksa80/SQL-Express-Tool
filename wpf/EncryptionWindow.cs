@@ -103,7 +103,7 @@ class EncryptionWindow
         sp.Children.Add(Section(hasKey ? "Make a new key" : "Set up encryption"));
         sp.Children.Add(Hint(hasKey
             ? "Rotating makes a new key for new backups; the current one stays so older backups still restore. Choose a passphrase for the new key."
-            : "Choose a passphrase (12 or more characters). It protects the copy of the key kept on the share, so a rebuilt server can get the backups back. You will also get a one-time recovery key."));
+            : "Choose a passphrase of 12 or more characters; a few unrelated words strung together works well. Avoid common passwords (even with digits added), straight runs such as 123456789012, and the name of this server or its SQL instance. It protects the copy of the key kept on the share, so a rebuilt server can get the backups back. You will also get a one-time recovery key."));
         sp.Children.Add(Label("Passphrase"));
         pass1 = Pw(sp);
         sp.Children.Add(Label("Passphrase again"));

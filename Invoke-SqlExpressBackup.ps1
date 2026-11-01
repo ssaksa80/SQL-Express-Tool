@@ -961,16 +961,80 @@ function Get-SebRecoveryKek {
   return , (Get-SebSubKey -Master $RecoveryKey -Label 'seb-recovery-kek-v1')
 }
 
+# The passphrases attackers try first. One of these is a match when it is the WHOLE passphrase, with or
+# without digits before and after it ('Password1234', '2024backup') - never when it is merely a part of a
+# longer one: 'my-nightly-backup-vault-7xQ' is a good passphrase. Lower case; matched without regard to case.
+$script:SebPassphraseBlocklist = @(
+  'password', 'passw0rd', 'qwerty', 'letmein', 'admin', 'welcome', 'iloveyou', 'changeme', '123456', 'abc123',
+  'sqlserver', 'sqlexpress', 'backup', 'database'
+)
+
+# True when every character is the next one up - or every one the next one down - in the digits 0-9 or in
+# the letters a-z (case ignored), wrapping at the end: 9 then 0, z then a. So 123456789012, which runs on
+# past 9 to 0, 1, 2, is a run just as abcdefghijkl is.
+function Test-SebCharacterRun {
+  param([string]$Text)
+  $lower = $Text.ToLowerInvariant()
+  foreach ($alphabet in @('0123456789', 'abcdefghijklmnopqrstuvwxyz')) {
+    $n = $alphabet.Length
+    $at = New-Object System.Collections.Generic.List[int]
+    foreach ($c in $lower.ToCharArray()) {
+      $i = $alphabet.IndexOf($c)
+      if ($i -lt 0) { break }
+      $at.Add($i)
+    }
+    if ($at.Count -ne $lower.Length -or $at.Count -lt 2) { continue }
+    $up = $true; $down = $true
+    for ($k = 1; $k -lt $at.Count; $k++) {
+      $step = ($at[$k] - $at[$k - 1] + $n) % $n
+      if ($step -ne 1) { $up = $false }
+      if ($step -ne ($n - 1)) { $down = $false }
+    }
+    if ($up -or $down) { return $true }
+  }
+  return $false
+}
+
+# Refuses the passphrases that are guessed first; it asks for no mix of character classes, which only
+# breeds 'Password1!'. Every rule is measured on the NFC form, because that is what the key derivation
+# hashes (a Version 2 escrow normalizes before deriving): a letter typed as a base plus a combining mark is
+# two UTF-16 units but one character once composed, and the gate must count what the derivation sees.
+#   - at least 12 characters, and at least 6 different ones (so one character repeated is refused too);
+#   - not a straight run that covers the whole passphrase (Test-SebCharacterRun);
+#   - not a blocklisted base, digits around it aside (the list above);
+#   - not dominated by the host name or the instance name: one of them, counted in all its occurrences,
+#     making up MORE THAN HALF of the passphrase. Both are in the share's folder names and in the escrow
+#     itself, so anyone who can read the share has them. A name that is merely a part of a longer
+#     passphrase is no reason to refuse it.
+# A refusal says which rule fired and never repeats the passphrase.
 function Test-SebPassphrase {
-  param([string]$Passphrase)
-  if ([string]::IsNullOrEmpty($Passphrase) -or $Passphrase.Length -lt 12) { throw 'the passphrase must be at least 12 characters - it is all that protects the key copy on the share' }
+  param([string]$Passphrase, [string]$HostName = '', [string]$InstanceLabel = '')
+  $text = ''
+  if (-not [string]::IsNullOrEmpty($Passphrase)) {
+    try { $text = $Passphrase.Normalize([System.Text.NormalizationForm]::FormC) }
+    catch { throw 'the passphrase contains a character that is not valid text (half of a surrogate pair) - retype it' }
+  }
+  if ($text.Length -lt 12) { throw 'the passphrase must be at least 12 characters - it is all that protects the key copy on the share' }
+  $seen = New-Object 'System.Collections.Generic.HashSet[char]'
+  foreach ($c in $text.ToCharArray()) { [void]$seen.Add($c) }
+  if ($seen.Count -lt 6) { throw 'the passphrase repeats too few different characters - it needs at least 6 different ones (a few unrelated words strung together is easy to remember and hard to guess)' }
+  if (Test-SebCharacterRun $text) { throw 'the passphrase is a straight run of consecutive characters (like 123456 or abcdef), which is among the first things anyone tries - use a few unrelated words instead' }
+  $lower = $text.ToLowerInvariant()
+  $common = ($script:SebPassphraseBlocklist | ForEach-Object { [regex]::Escape($_) }) -join '|'
+  if ($lower -match ('^[0-9]*(?:' + $common + ')[0-9]*$')) { throw 'the passphrase is a very common password (digits before or after it do not help) - use a few unrelated words instead' }
+  foreach ($context in @(@('host name', $HostName), @('instance name', $InstanceLabel))) {
+    $name = ([string]$context[1]).Trim().ToLowerInvariant()
+    if ($name -eq '') { continue }   # an empty needle is an error to String.Replace, and screens nothing
+    $covered = $lower.Length - $lower.Replace($name, '').Length
+    if ($covered * 2 -gt $lower.Length) { throw ('the passphrase is mostly the {0}, which anyone who can read the share can also see - use something that does not lean on it' -f $context[0]) }
+  }
 }
 
 # The escrow: the data key wrapped twice, by the passphrase and by the recovery key. It
 # holds nothing usable without one of them.
 function New-SebEscrow {
   param([byte[]]$DataKey, [string]$Passphrase, [byte[]]$RecoveryKey, [int]$Iterations = 600000, [string]$HostName = $env:COMPUTERNAME, [string]$InstanceLabel = '')
-  Test-SebPassphrase $Passphrase
+  Test-SebPassphrase $Passphrase -HostName $HostName -InstanceLabel $InstanceLabel
   $salt = New-SebRandomBytes 16
   $pk = Get-SebPassphraseKek -Passphrase $Passphrase -Salt $salt -Iterations $Iterations -NormalizeNfc
   $rk = Get-SebRecoveryKek -RecoveryKey $RecoveryKey
@@ -6281,7 +6345,7 @@ try {
       $again = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($p2))
       if ($passphrase -cne $again) { throw 'the two passphrases differ - nothing was changed' }
     }
-    Test-SebPassphrase $passphrase
+    Test-SebPassphrase $passphrase -HostName $env:COMPUTERNAME -InstanceLabel ([string]$config.InstanceName)
     $dataKey = New-SebRandomBytes 32
     $recovery = New-SebRandomBytes 32
     $escrow = New-SebEscrow -DataKey $dataKey -Passphrase $passphrase -RecoveryKey $recovery -InstanceLabel ([string]$config.InstanceName)

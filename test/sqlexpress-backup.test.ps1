@@ -2315,6 +2315,130 @@ try {
   if ($null -ne $wiSync) { $wiSyncCmds = @($wiSync.FindAll($wiIsCommand, $true) | ForEach-Object { $_.GetCommandName() }) }
   Assert (($wiSyncCmds -contains 'Copy-Item') -and -not ($wiSyncCmds -contains 'Set-SebSecretAcl') -and -not ($wiSyncCmds -contains 'Write-SebEscrowFile')) 'the copy put on the share is not locked down: a rebuilt server has to be able to read it there'
 
+  # ---- ENC-2c. passphrase strength: refuse what is guessed first, mandate no composition ------------
+  # NIST-800-63B flavoured: screen out the passphrases attackers try first and require nothing about
+  # character classes (a mandate only breeds 'Password1!'). Each refusal below is built to trip ONE rule:
+  # every input is 12 or more characters, so the length floor is never what refuses it. The message names
+  # the rule that did, so a rule that stops firing cannot hide behind another that still does. A bare
+  # "it threw" would prove nothing here: any other rule, or any unrelated error, satisfies it.
+  $pwVerdict = {
+    param([string]$p, [hashtable]$ctx = @{})
+    $m = ''
+    try { Test-SebPassphrase $p @ctx } catch { $m = $_.Exception.Message }
+    $m
+  }
+  $pwDistinct = { param([string]$s) $h = New-Object 'System.Collections.Generic.HashSet[char]'; foreach ($c in $s.ToCharArray()) { [void]$h.Add($c) }; $h.Count }
+  $pwEchoed = @()
+  foreach ($pwCase in @(
+      @('aaaaaaaaaaaa', '*different characters*'),     # one character, repeated
+      @('abababababab', '*different characters*'),     # two
+      @('abcdeabcdeab', '*different characters*'),     # five: one short of the six that are needed
+      @('abcdefghijkl', '*consecutive characters*'),   # a straight ascending run
+      @('lkjihgfedcba', '*consecutive characters*'),   # descending
+      @('ABCDEFGHIJKL', '*consecutive characters*'),   # case makes no difference
+      @('123456789012', '*consecutive characters*'),   # digits run on past 9: ... 8 9 0 1 2
+      @('345678901234', '*consecutive characters*'),   # the same wrap from the middle (no 123456 in it for the blocklist to catch)
+      @('987654321098', '*consecutive characters*'),   # descending through 0 and on to 9
+      @('Password1234', '*very common password*'),     # a blocklisted base with digits after it
+      @('2024PassWord', '*very common password*'),     # digits before it, any case
+      @('99Backup2024', '*very common password*')      # digits on both sides
+    )) {
+    $m = & $pwVerdict $pwCase[0]
+    Assert ($m -like $pwCase[1]) "the weak passphrase '$($pwCase[0])' is refused, by the right rule ($m)"
+    if ($m.IndexOf($pwCase[0], [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $pwEchoed += $pwCase[0] }
+  }
+  # The starter blocklist, word by word: each is refused on its own with digits after it.
+  foreach ($pwWord in @('password', 'passw0rd', 'qwerty', 'letmein', 'admin', 'welcome', 'iloveyou', 'changeme', '123456', 'abc123', 'sqlserver', 'sqlexpress', 'backup', 'database')) {
+    $pwTyped = $pwWord + '7391028465'
+    $m = & $pwVerdict $pwTyped
+    Assert ($m -like '*very common password*') "the common base '$pwWord', with digits after it, is refused ($m)"
+    if ($m.IndexOf($pwTyped, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $pwEchoed += $pwTyped }
+  }
+  Assert ($pwEchoed.Count -eq 0) 'a refusal never repeats the passphrase it refused'
+
+  # What must NOT be refused matters as much. A blocklisted word is a match only when it is the whole
+  # passphrase (digits aside) - never because it is a part of a longer one - and no mix of character
+  # classes is demanded.
+  foreach ($pwGood in @(
+      'correct-horse-battery-staple-9',
+      'my-nightly-backup-vault-7xQ',            # holds a blocklisted word, only as a part of it
+      'staple-password-giraffe-lantern',
+      'a long enough passphrase',               # the one the escrow tests above rely on
+      'abcdefabcdef',                           # exactly 6 different characters is enough
+      'quietmuddyfoxes',                        # lower-case letters and nothing else
+      '730581946205'                            # digits and nothing else
+    )) {
+    $m = & $pwVerdict $pwGood
+    Assert ($m -ceq '') "the passphrase '$pwGood' is accepted ($m)"
+  }
+  Assert ((& $pwVerdict 'correct-hor') -like '*at least 12 characters*') 'the 12-character floor is kept: 11 is refused'
+  Assert ((& $pwVerdict 'correct-hors') -ceq '') '  and 12 is accepted'
+  Assert ((& $pwVerdict '') -like '*at least 12 characters*') '  and an empty passphrase is refused as too short, not thrown out of the normalizer'
+
+  # The contextual screen. 'prod-sqlhost-vm' is 15 characters and unremarkable, so on its own it is
+  # accepted: only the host-name rule can be what refuses it below. "Dominant" means the name makes up
+  # MORE THAN HALF of the passphrase (all its occurrences counted); the pair at 17 and 18 characters pins
+  # that from both sides.
+  $pwHost = 'prod-sqlhost-vm'
+  Assert ((& $pwVerdict $pwHost) -ceq '') 'a host-like passphrase is fine when it is nobody''s host name'
+  $m = & $pwVerdict $pwHost @{ HostName = $pwHost }
+  Assert ($m -like '*host name*') "the host name itself is refused as a passphrase ($m)"
+  Assert ((& $pwVerdict 'PROD-SQLHOST-VM' @{ HostName = $pwHost }) -like '*host name*') '  whatever the case'
+  Assert ((& $pwVerdict ($pwHost + '-2026') @{ HostName = $pwHost }) -like '*host name*') '  and with a little added, it is still mostly the host name'
+  Assert ((& $pwVerdict ($pwHost + $pwHost) @{ HostName = $pwHost }) -like '*host name*') '  and so is the name written twice over'
+  $pwName = 'xqzvjwkpy'
+  Assert ((& $pwVerdict ($pwName + 'mbrtnfal') @{ HostName = $pwName }) -like '*host name*') '17 characters of which 9 are the host name (more than half): refused'
+  Assert ((& $pwVerdict ($pwName + 'mbrtnfalz') @{ HostName = $pwName }) -ceq '') '18 characters of which 9 are the host name (exactly half): not dominant, accepted'
+  Assert ((& $pwVerdict ('giraffes-' + $pwHost + '-sunrise-lantern') @{ HostName = $pwHost }) -ceq '') 'a host name inside a long passphrase is no reason to refuse it'
+  $pwInst = 'warehouse-inst-04'
+  Assert ((& $pwVerdict $pwInst) -ceq '') 'an instance-like passphrase is fine when it is nobody''s instance name'
+  $m = & $pwVerdict $pwInst @{ InstanceLabel = $pwInst }
+  Assert ($m -like '*instance name*') "the instance name is refused as a passphrase too ($m)"
+  Assert ((& $pwVerdict 'correct-horse-battery-staple-9' @{ HostName = $pwHost; InstanceLabel = $pwInst }) -ceq '') 'with both names given, a passphrase that is neither is accepted'
+  # An empty needle is an error to String.Replace, so blank names have to be skipped, not screened.
+  Assert ((& $pwVerdict 'correct-horse-battery-staple-9' @{ HostName = ''; InstanceLabel = '   ' }) -ceq '') 'blank host and instance names are no screen at all, and no error'
+
+  # The same screen when it is reached through New-SebEscrow, which is how setup uses it.
+  $m = ''; try { [void](New-SebEscrow -DataKey $dek -Passphrase $pwHost -RecoveryKey $rk -Iterations 1000 -HostName $pwHost) } catch { $m = $_.Exception.Message }
+  Assert ($m -like '*host name*') 'New-SebEscrow screens the passphrase against the host name it is given'
+  $m = ''; try { [void](New-SebEscrow -DataKey $dek -Passphrase $pwInst -RecoveryKey $rk -Iterations 1000 -InstanceLabel $pwInst) } catch { $m = $_.Exception.Message }
+  Assert ($m -like '*instance name*') 'and against the instance name it is given'
+  $pwEsc = New-SebEscrow -DataKey $dek -Passphrase $pwHost -RecoveryKey $rk -Iterations 1000 -HostName 'some-other-box' -InstanceLabel 'OTHERINST'
+  Assert ($pwEsc.Version -eq 2 -and (Get-SebKeyId (Open-SebEscrow -Escrow $pwEsc -Passphrase $pwHost)) -eq (Get-SebKeyId $dek)) 'a passphrase that is neither name still makes an escrow, and it opens'
+
+  # The handler runs only as a whole elevated script, which a unit suite cannot do, so its wiring is pinned
+  # the way ENC-2b pins the ACL: the contextual screen is worth nothing if setup never says whose names.
+  $pwCall = @($wiSetup | Where-Object { $_.GetCommandName() -eq 'Test-SebPassphrase' })
+  $pwArgs = @{}
+  if ($pwCall.Count -eq 1) {
+    $pwEls = @($pwCall[0].CommandElements)
+    for ($pwI = 0; $pwI -lt $pwEls.Count - 1; $pwI++) {
+      if ($pwEls[$pwI] -is [System.Management.Automation.Language.CommandParameterAst]) { $pwArgs[$pwEls[$pwI].ParameterName] = $pwEls[$pwI + 1].Extent.Text }
+    }
+  }
+  Assert ($pwCall.Count -eq 1 -and $pwArgs['HostName'] -match 'COMPUTERNAME' -and $pwArgs['InstanceLabel'] -match 'InstanceName') '-SetupEncryption screens the passphrase against this host''s name and the config''s instance name'
+
+  # The gate has to judge what the key derivation will hash, and that is the NFC form (a Version 2 escrow
+  # normalizes before deriving). A letter typed as a base plus a combining mark is two UTF-16 units but one
+  # character once composed, so counting the typed form lets through a passphrase the derivation sees as
+  # shorter and plainer. These two are built so that counting as typed would ACCEPT them.
+  $pwAccents = (@(0x00E9, 0x00E0, 0x00F9, 0x00F2, 0x00EA, 0x00E2) | ForEach-Object { [string][char]$_ }) -join ''
+  $pwAccentsNfd = $pwAccents.Normalize([System.Text.NormalizationForm]::FormD)
+  Assert ($pwAccents.Length -eq 6 -and $pwAccentsNfd.Length -eq 12 -and (& $pwDistinct $pwAccentsNfd) -ge 6) 'six accented letters: 6 characters composed, but typed decomposed 12 code units of 7 different ones (it would clear the length and variety floors if counted as typed)'
+  Assert ((& $pwVerdict $pwAccentsNfd) -like '*at least 12 characters*') 'typed decomposed they are still 6 characters: refused as too short'
+  Assert ((& $pwVerdict $pwAccents) -like '*at least 12 characters*') '  the same verdict as typed composed'
+  $pwFive = ((@(0x00E9, 0x00E0, 0x00F9, 0x00F2, 0x00EA) * 3) | Select-Object -First 12 | ForEach-Object { [string][char]$_ }) -join ''
+  $pwFiveNfd = $pwFive.Normalize([System.Text.NormalizationForm]::FormD)
+  Assert ($pwFive.Length -eq 12 -and (& $pwDistinct $pwFive) -eq 5 -and $pwFiveNfd.Length -eq 24 -and (& $pwDistinct $pwFiveNfd) -ge 6) 'five accented letters repeated: 12 characters of 5 different ones composed, but 24 code units of 7 different ones typed decomposed'
+  Assert ((& $pwVerdict $pwFiveNfd) -like '*different characters*') 'typed decomposed they are still 5 different characters: refused for variety'
+  Assert ((& $pwVerdict $pwFive) -like '*different characters*') '  the same verdict as typed composed'
+  $pwStrongNfc = 'correct-horse-caf' + [string][char]0x00E9 + '-battery-9'
+  $pwStrongNfd = $pwStrongNfc.Normalize([System.Text.NormalizationForm]::FormD)
+  Assert (-not [string]::Equals($pwStrongNfc, $pwStrongNfd, [System.StringComparison]::Ordinal) -and (& $pwVerdict $pwStrongNfc) -ceq '' -and (& $pwVerdict $pwStrongNfd) -ceq '') 'a strong passphrase with an accent is accepted typed either way'
+  # String.Normalize throws on half a surrogate pair; the gate must say so in words rather than let that escape.
+  $m = & $pwVerdict (([string][char]0xD800) + 'correct-horse-battery')
+  Assert ($m -like '*not valid text*') "half of a surrogate pair is refused with a message, not thrown out of the normalizer ($m)"
+
   # ---- ENC-3. the pipeline: publish names, and back through restore ------------------
   $facts = [pscustomobject]@{ Kind = 'full'; FirstLSN = [decimal]1; LastLSN = [decimal]2; DatabaseBackupLSN = [decimal]0; CheckpointLSN = [decimal]1; Finish = [datetime]'2026-09-25 01:00' }
   $reader = { param($c, $f, $k) $facts }
