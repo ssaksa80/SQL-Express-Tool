@@ -2280,6 +2280,7 @@ try {
   Write-SebEscrowFile -Escrow $escLocal -Path $escRealPath
   $escAcl = Get-Acl -LiteralPath $escRealPath
   $escIds = @($escAcl.Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.NTAccount]).Value } | Sort-Object -Unique)
+  & icacls.exe $escRealPath /reset | Out-Null   # drop the SYSTEM/Administrators DACL so the non-elevated cleanup below can delete it
   Assert ($escAcl.AreAccessRulesProtected -and $escIds.Count -eq 2 -and ($escIds -contains 'NT AUTHORITY\SYSTEM') -and ($escIds -contains 'BUILTIN\Administrators')) "by default the escrow file is left to SYSTEM and Administrators only, nothing inherited ($($escIds -join ', '))"
 
   # The handlers run only as a whole elevated script, which a unit suite cannot do, so the wiring is pinned

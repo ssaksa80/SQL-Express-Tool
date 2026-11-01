@@ -146,7 +146,7 @@ This is the one **accepted behavior change**: after upgrade, restoring a *pre-en
 | New `SEBENC02` `.enc` | Full ctx + sidecar cross-check. |
 | Existing plaintext/`.zip` backups, pre-encryption, on an established instance | **Blocked by default**; restored with `-AllowUnencryptedSource` / WPF confirm. Age out via retention. |
 | Backups on a never-encrypted instance | No change. |
-| Existing escrow `Version = 1` | Opens with as-typed passphrase (no NFC); `Iterations` now bounds-checked (600000 is in range). |
+| Existing escrow `Version = 1` | Opens with as-typed passphrase (no NFC); `Iterations` now ceiling-checked (600000 is under the max). |
 | New escrow `Version = 2` | NFC-normalized passphrase; bounds-checked iterations. |
 | Existing keyring / config / credential seal | Unchanged (credential seal uses `Protect-SebBytes`, which does not use the 4.7.2-only ctors). |
 
@@ -159,7 +159,7 @@ This is the one **accepted behavior change**: after upgrade, restoring a *pre-en
 - The `:6122`/`:6361` fixes are non-encryption; they land as a separate, clearly-labeled commit on the same branch.
 
 ### 6.2 Escrow `Iterations` bounds
-`Open-SebEscrow` passes `[int]$Escrow.Iterations` straight into `Rfc2898DeriveBytes` (`:962`). A tampered `2^31-1` burns ~hours of CPU. **Bounds-check on read and reject** (do not silently clamp — a 10,000,000-round attempt is itself a mini-DoS and would mask tampering): require `100000 <= Iterations <= 10000000`, else throw "escrow iteration count N is outside the accepted range — the escrow may be corrupt or tampered". `New-SebEscrow` default stays 600000. Tampering `Iterations` was only ever a DoS (a wrong KEK fails the HMAC; the `KeyId` check already stops a key-swap), so reject-fast is the whole fix.
+`Open-SebEscrow` passes `[int]$Escrow.Iterations` straight into `Rfc2898DeriveBytes`. A tampered `2^31-1` burns ~hours of CPU. **Bounds-check on read and reject-fast, CEILING ONLY:** reject `Iterations > 10000000`, throwing "escrow iteration count N is outside the accepted range (max 10000000) - it may be corrupt or tampered". **No floor** (revised from an earlier `100000 <= Iterations` draft; recorded as a ruling in the SDD ledger): the existing suite mints a 2000-round escrow, and a low count is the operator's own weak choice - an attacker cannot forge a valid low-iteration escrow without the DEK. `New-SebEscrow` default stays 600000. Tampering `Iterations` was only ever a DoS (a wrong KEK fails the HMAC; the `KeyId` check already stops a key-swap), so reject-fast is the whole fix.
 
 ### 6.3 Escrow local ACL
 The escrow is written to the config dir without `Set-SebSecretAcl` at `:6229` (setup) and copied without it at `:6280` (import) — unlike the keyring/key/cred which all get it. Add `Set-SebSecretAcl` after both writes.
@@ -202,7 +202,7 @@ Rewrite `Test-SebPassphrase` (`:929`). Keep the `>= 12` floor and add, NIST-800-
 - Sidecar tamper refused: flip a byte in the sidecar -> refuse; remove the sidecar when `ctx.sidecar != '-'` -> refuse.
 - Lone-file fallback: v2 `.enc` outside a share layout -> positional check skipped with a WARN, still decrypts when the name + sidecar match.
 - Policy: established instance + bare `.bak` -> refused by both gates; with `-AllowUnencryptedSource` -> admitted + WARN. Never-established instance -> admitted, no flag.
-- Iterations: escrow with `Iterations` 1 and `2^31-1` -> rejected fast; 600000 -> opens.
+- Iterations: escrow with `Iterations` `2^31-1` -> rejected fast (over ceiling); 2000 and 600000 -> open (no floor).
 - Passphrase: `aaaaaaaaaaaa`, `Password1234`, host/instance name, a straight run -> rejected; a normal strong passphrase -> accepted.
 - NFC: an NFD vs NFC form opens the same `Version = 2` escrow identically; a `Version = 1` escrow opens with as-typed bytes (NFD form that opened before still opens).
 - `.NET` preflight: injected low `Release` -> throws naming the shortfall; `>= 461808` -> passes.
