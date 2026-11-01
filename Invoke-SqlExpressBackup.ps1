@@ -1026,6 +1026,17 @@ function Get-SebEscrowShareDir {
   return (Join-Path (Join-Path ([string]$Config.SharePath) (Get-SebSafeName $env:COMPUTERNAME)) (Get-SebSafeName ([string]$Config.InstanceName)))
 }
 
+# Write an escrow into this server's config folder and lock it to SYSTEM + Administrators, as the
+# keyring beside it is. Only this LOCAL copy: the one Sync-SebEscrowToShare puts on the share is meant
+# to be readable there (a rebuilt server finds it that way), so it never comes through here. The lock is
+# a replaceable scriptblock so the suite can observe that it is applied, and when.
+function Write-SebEscrowFile {
+  param([object]$Escrow, [string]$Path, [scriptblock]$AclSetter)
+  if (-not $AclSetter) { $AclSetter = { param($p) Set-SebSecretAcl $p } }
+  Set-Content -LiteralPath $Path -Value ($Escrow | ConvertTo-Json) -Encoding ASCII
+  & $AclSetter $Path
+}
+
 # Put every local escrow on the share, beside the backups it unlocks, if it is missing or
 # different there. Run by the data pass (SYSTEM, which can already write the share) - the
 # operator who ran -SetupEncryption may not be able to. Returns whether all are there.
@@ -6279,7 +6290,7 @@ try {
     try { $ring = Read-SebKeyring } catch { throw ('the existing keyring cannot be read, so a new key would orphan the old ones: {0}' -f $_.Exception.Message) }
     $ring[$keyId] = $dataKey
     Write-SebKeyring -Keyring $ring
-    Set-Content -LiteralPath (Join-Path $script:SebConfigDir (Get-SebEscrowName $keyId)) -Value ($escrow | ConvertTo-Json) -Encoding ASCII
+    Write-SebEscrowFile -Escrow $escrow -Path (Join-Path $script:SebConfigDir (Get-SebEscrowName $keyId))
     Add-Member -InputObject $config -MemberType NoteProperty -Name 'ActiveKeyId' -Value $keyId -Force
     Add-Member -InputObject $config -MemberType NoteProperty -Name 'EncryptBackups' -Value $true -Force
     Write-SebConfig -Config $config
@@ -6330,8 +6341,11 @@ try {
         $key = Open-SebEscrow -Escrow $escrow -Passphrase $passphrase -RecoveryKey $recoveryText
         $ring[[string]$escrow.KeyId] = $key
         $imported += [string]$escrow.KeyId
-        # Keep the escrow locally too, so this server re-publishes it like one it made.
-        Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $script:SebConfigDir (Get-SebEscrowName ([string]$escrow.KeyId))) -Force
+        # Keep the escrow locally too, so this server re-publishes it like one it made - and locked down
+        # like the one -SetupEncryption writes. It is the copy that is locked, never the one it came from.
+        $localEscrow = Join-Path $script:SebConfigDir (Get-SebEscrowName ([string]$escrow.KeyId))
+        Copy-Item -LiteralPath $f.FullName -Destination $localEscrow -Force
+        Set-SebSecretAcl $localEscrow
       }
       catch { $failed += ('{0}: {1}' -f $f.Name, $_.Exception.Message) }
     }

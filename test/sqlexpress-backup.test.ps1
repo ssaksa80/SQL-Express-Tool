@@ -2257,6 +2257,63 @@ try {
   $msg = ''; try { [void](Open-SebEscrow -Escrow $escV1 -Passphrase $nfc) } catch { $msg = $_.Exception.Message }
   Assert ($msg -like '*does not open*') '  and is not normalized: the composed spelling of that passphrase does not open it'
 
+  # ---- ENC-2b. the escrow kept on this server is locked down like the keyring beside it --------
+  # Only the LOCAL copy. The copy on the share is meant to be readable there - that is how a rebuilt
+  # server finds it - so it is never routed through here.
+  $aclSeen = New-Object System.Collections.ArrayList
+  $aclSpy = { param($p) [void]$aclSeen.Add([pscustomobject]@{ Path = $p; Existed = (Test-Path -LiteralPath $p) }) }
+  $dekLocal = New-SebRandomBytes 32
+  $escLocal = New-SebEscrow -DataKey $dekLocal -Passphrase 'a long enough passphrase' -RecoveryKey (New-SebRandomBytes 32) -Iterations 2000
+  $escPath = "$encRoot\encryption-key-test.json"
+  Write-SebEscrowFile -Escrow $escLocal -Path $escPath -AclSetter $aclSpy
+  Assert (Test-Path $escPath) 'the escrow file is written'
+  Assert (@($aclSeen | Where-Object { $_.Path -eq $escPath }).Count -eq 1) 'the local escrow file is ACL-restricted on write'
+  Assert ($aclSeen.Count -eq 1 -and $aclSeen[0].Existed) '  exactly once, and only after the file exists'
+  $escRead = Get-Content -LiteralPath $escPath -Raw | ConvertFrom-Json
+  Assert ((Get-SebKeyId (Open-SebEscrow -Escrow $escRead -Passphrase 'a long enough passphrase')) -eq (Get-SebKeyId $dekLocal)) 'what was written is the whole escrow: read back, it opens'
+  $escBytes = [IO.File]::ReadAllBytes($escPath)
+  Assert ($escBytes[0] -eq 0x7B -and @($escBytes | Where-Object { $_ -gt 127 }).Count -eq 0) '  as plain ASCII JSON with no byte-order mark'
+
+  # With no setter - which is how the handlers call it - the real ACL goes on. Checked as the sealed-key
+  # ACL is in section 9: on a file this user made, which needs no elevation.
+  $escRealPath = "$encRoot\encryption-key-real.json"
+  Write-SebEscrowFile -Escrow $escLocal -Path $escRealPath
+  $escAcl = Get-Acl -LiteralPath $escRealPath
+  $escIds = @($escAcl.Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.NTAccount]).Value } | Sort-Object -Unique)
+  Assert ($escAcl.AreAccessRulesProtected -and $escIds.Count -eq 2 -and ($escIds -contains 'NT AUTHORITY\SYSTEM') -and ($escIds -contains 'BUILTIN\Administrators')) "by default the escrow file is left to SYSTEM and Administrators only, nothing inherited ($($escIds -join ', '))"
+
+  # The handlers run only as a whole elevated script, which a unit suite cannot do, so the wiring is pinned
+  # structurally (as ENC-6 does for the preflight): the lock is worth nothing if a handler writes or copies
+  # the escrow some other way. Commands are read from the syntax tree, so a comment cannot satisfy or break it.
+  $wiAst = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$null)
+  $wiIsCommand = { param($n) $n -is [System.Management.Automation.Language.CommandAst] }
+  $wiClauses = @($wiAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] }, $true) | ForEach-Object { $_.Clauses })
+  $wiHandler = {
+    param($flag)
+    $clause = $wiClauses | Where-Object { $_.Item1.Extent.Text -eq ('$' + $flag) } | Select-Object -First 1
+    if ($null -eq $clause) { return @() }
+    return @($clause.Item2.FindAll($wiIsCommand, $true))
+  }
+  $wiSetup = @(& $wiHandler 'SetupEncryption')
+  Assert (@($wiSetup | Where-Object { $_.GetCommandName() -eq 'Write-SebEscrowFile' }).Count -eq 1) '-SetupEncryption writes the escrow through Write-SebEscrowFile'
+  $wiImport = @(& $wiHandler 'ImportEncryptionKey')
+  $wiCopy = @($wiImport | Where-Object { $_.GetCommandName() -eq 'Copy-Item' })
+  $wiLock = @($wiImport | Where-Object { $_.GetCommandName() -eq 'Set-SebSecretAcl' })
+  Assert ($wiCopy.Count -eq 1 -and $wiLock.Count -eq 1 -and $wiLock[0].Extent.StartOffset -gt $wiCopy[0].Extent.StartOffset) '-ImportEncryptionKey locks the escrow down after it copies it in'
+  # What it locks must be the copy it made, not the file it read from (that one is on the share).
+  $wiDest = ''
+  if ($wiCopy.Count -eq 1) {
+    $wiEls = @($wiCopy[0].CommandElements)
+    for ($wiI = 0; $wiI -lt $wiEls.Count - 1; $wiI++) {
+      if ($wiEls[$wiI] -is [System.Management.Automation.Language.CommandParameterAst] -and $wiEls[$wiI].ParameterName -eq 'Destination') { $wiDest = $wiEls[$wiI + 1].Extent.Text }
+    }
+  }
+  Assert ($wiDest -ne '' -and $wiLock.Count -eq 1 -and $wiLock[0].CommandElements.Count -eq 2 -and $wiLock[0].CommandElements[1].Extent.Text -ceq $wiDest) '  and what it locks is the destination of that copy, not its source'
+  $wiSync = $wiAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Sync-SebEscrowToShare' }, $true)
+  $wiSyncCmds = @()
+  if ($null -ne $wiSync) { $wiSyncCmds = @($wiSync.FindAll($wiIsCommand, $true) | ForEach-Object { $_.GetCommandName() }) }
+  Assert (($wiSyncCmds -contains 'Copy-Item') -and -not ($wiSyncCmds -contains 'Set-SebSecretAcl') -and -not ($wiSyncCmds -contains 'Write-SebEscrowFile')) 'the copy put on the share is not locked down: a rebuilt server has to be able to read it there'
+
   # ---- ENC-3. the pipeline: publish names, and back through restore ------------------
   $facts = [pscustomobject]@{ Kind = 'full'; FirstLSN = [decimal]1; LastLSN = [decimal]2; DatabaseBackupLSN = [decimal]0; CheckpointLSN = [decimal]1; Finish = [datetime]'2026-09-25 01:00' }
   $reader = { param($c, $f, $k) $facts }
