@@ -252,11 +252,11 @@ class OptionsPanel : Panel
     public string BuildArguments(string mediaPath)
     {
         StringBuilder sb = new StringBuilder();
-        sb.Append("-RestoreRun -RestoreFrom \"").Append(mediaPath).Append("\"");
-        sb.Append(" -RestoreAs \"").Append(TargetName).Append("\"");
+        sb.Append("-RestoreRun -RestoreFrom ").Append(SebApp.QuoteArg(mediaPath));
+        sb.Append(" -RestoreAs ").Append(SebApp.QuoteArg(TargetName));
         sb.Append(" -RestoreRecoveryState ").Append(RecoveryState);
-        if (dataDir.Text.Trim().Length > 0) { sb.Append(" -RestoreDataDir \"").Append(dataDir.Text.Trim()).Append("\""); }
-        if (logDir.Text.Trim().Length > 0) { sb.Append(" -RestoreLogDir \"").Append(logDir.Text.Trim()).Append("\""); }
+        if (dataDir.Text.Trim().Length > 0) { sb.Append(" -RestoreDataDir ").Append(SebApp.QuoteArg(dataDir.Text.Trim())); }
+        if (logDir.Text.Trim().Length > 0) { sb.Append(" -RestoreLogDir ").Append(SebApp.QuoteArg(logDir.Text.Trim())); }
         if (Replace) { sb.Append(" -RestoreReplace"); }
         if (RestrictedUser) { sb.Append(" -RestoreRestrictedUser"); }
         if (CloseConnections) { sb.Append(" -RestoreCloseConnections"); }

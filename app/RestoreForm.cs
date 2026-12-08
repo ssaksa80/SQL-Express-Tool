@@ -448,7 +448,7 @@ class RestoreForm : Form
         SetBusy(true);
         Thread t = new Thread(delegate ()
         {
-            string outp = RunMode("-RestoreInspect \"" + b.Path + "\"");
+            string outp = RunMode("-RestoreInspect " + SebApp.QuoteArg(b.Path));
             Dictionary<string, object> d = LastJson(outp);
             BeginInvoke(new Action(delegate { ApplyInspect(d); }));
         });
@@ -511,7 +511,7 @@ class RestoreForm : Form
         progress.Begin("verify");
         Thread t = new Thread(delegate ()
         {
-            string outp = RunMode("-RestoreVerify \"" + current.Path + "\"");
+            string outp = RunMode("-RestoreVerify " + SebApp.QuoteArg(current.Path));
             Dictionary<string, object> d = LastJson(outp);
             BeginInvoke(new Action(delegate
             {

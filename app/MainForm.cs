@@ -14,6 +14,28 @@ using System.Windows.Forms;
 
 static class SebApp
 {
+    // The engine is started with powershell.exe -File, so an argument is split by the
+    // Windows command-line rules, where a single quote means nothing. Every value that
+    // goes to the engine is quoted here: backslashes before a quote are doubled, and an
+    // embedded quote is escaped so it cannot end the argument.
+    public static string QuoteArg(string s)
+    {
+        if (s == null) { s = ""; }
+        System.Text.StringBuilder b = new System.Text.StringBuilder("\"");
+        int slashes = 0;
+        foreach (char c in s)
+        {
+            if (c == '\\') { slashes++; continue; }
+            if (c == '"') { b.Append('\\', slashes * 2 + 1); }
+            else { b.Append('\\', slashes); }
+            slashes = 0;
+            b.Append(c);
+        }
+        b.Append('\\', slashes * 2);
+        b.Append('"');
+        return b.ToString();
+    }
+
     // A windowed exe has no console of its own, but it usually HAS a parent one when
     // somebody runs it by hand or a test launches it. Attaching to that parent turns
     // a silent "exited 2" into the actual reason. dev-ba lost real time to this exact
@@ -642,15 +664,8 @@ class MainForm : Form
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
-        StringBuilder a = new StringBuilder();
-        a.Append("-Setup -SharePath ").Append(PsQuote(share));
-        string staging = txtStaging.Text.Trim();
-        if (staging.Length > 0) { a.Append(" -StagingPath ").Append(PsQuote(staging)); }
-        a.Append(" -IntervalHours ").Append(SafeInt(txtInterval.Text, 6, 1, 168));
-        a.Append(" -HourlyKeep ").Append(SafeInt(txtHourly.Text, 3, 1, 99));
-        a.Append(" -DailyKeepDays ").Append(SafeInt(txtDaily.Text, 7, 1, 365));
-        if (cboAuth.SelectedIndex == 0) { a.Append(" -UseWindowsAuth"); }
-        RunEngine(a.ToString(), true, "setup");
+        RunEngine(SetupArguments(share, txtStaging.Text.Trim(), SafeInt(txtInterval.Text, 6, 1, 168),
+            SafeInt(txtHourly.Text, 3, 1, 99), SafeInt(txtDaily.Text, 7, 1, 365), cboAuth.SelectedIndex == 0), true, "setup");
     }
 
     // There is no server to bypass any more, so this dialog IS the boundary rather
@@ -662,17 +677,25 @@ class MainForm : Form
         using (FullInstallDialog d = new FullInstallDialog())
         {
             if (d.ShowDialog(this) != DialogResult.OK) { return; }
-            StringBuilder a = new StringBuilder();
-            a.Append("-FullInstall -ShareName ").Append(PsQuote(d.ShareName));
-            a.Append(" -ShareFolder ").Append(PsQuote(d.ShareFolder));
-            a.Append(" -IntervalHours ").Append(SafeInt(txtInterval.Text, 6, 1, 168));
-            a.Append(" -HourlyKeep ").Append(SafeInt(txtHourly.Text, 3, 1, 99));
-            a.Append(" -DailyKeepDays ").Append(SafeInt(txtDaily.Text, 7, 1, 365));
-            RunEngine(a.ToString(), true, "full install");
+            RunEngine(FullInstallArguments(d.ShareName, d.ShareFolder, SafeInt(txtInterval.Text, 6, 1, 168),
+                SafeInt(txtHourly.Text, 3, 1, 99), SafeInt(txtDaily.Text, 7, 1, 365)), true, "full install");
         }
     }
 
-    static string PsQuote(string s) { return "'" + s.Replace("'", "''") + "'"; }
+    static string SetupArguments(string share, string staging, string interval, string hourly, string daily, bool windowsAuth)
+    {
+        string a = "-Setup -SharePath " + SebApp.QuoteArg(share);
+        if (staging.Length > 0) { a += " -StagingPath " + SebApp.QuoteArg(staging); }
+        a += " -IntervalHours " + interval + " -HourlyKeep " + hourly + " -DailyKeepDays " + daily;
+        if (windowsAuth) { a += " -UseWindowsAuth"; }
+        return a;
+    }
+
+    static string FullInstallArguments(string shareName, string shareFolder, string interval, string hourly, string daily)
+    {
+        return "-FullInstall -ShareName " + SebApp.QuoteArg(shareName) + " -ShareFolder " + SebApp.QuoteArg(shareFolder) +
+            " -IntervalHours " + interval + " -HourlyKeep " + hourly + " -DailyKeepDays " + daily;
+    }
 
     static string SafeInt(string s, int fallback, int min, int max)
     {

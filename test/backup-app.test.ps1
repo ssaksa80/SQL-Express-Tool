@@ -144,6 +144,75 @@ try {
   $enginePath = ([regex]::Match($report, 'engine: (.+)')).Groups[1].Value.Trim()
   Assert ($enginePath -like (Join-Path $env:LOCALAPPDATA '*')) "the engine lives under the user profile, not ProgramData (got '$enginePath')"
   Assert ($enginePath -notlike (Join-Path $env:ProgramData '*')) 'and definitely not where a SYSTEM task would run something a user can rewrite'
+
+  # ---- engine arguments survive the command line -----------------------------------
+  # The engine is started with powershell.exe -File, where a single quote is just a
+  # character: 'x y' arrived as two arguments, quotes included. A value holding a
+  # double quote could end its argument and add engine switches of its own. So the
+  # REAL builders in the built exe are run through a REAL powershell -File.
+  $asm = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe))
+  $any = [Reflection.BindingFlags]'Public,NonPublic,Static,Instance'
+  $echo = Join-Path $outDir 'echo.ps1'
+  Set-Content -LiteralPath $echo -Encoding ASCII -Value @'
+param([switch]$Setup, [switch]$FullInstall, [switch]$RestoreRun, [switch]$RestoreReplace,
+  [switch]$RestoreRestrictedUser, [switch]$RestoreCloseConnections, [switch]$UseWindowsAuth,
+  [string]$SharePath, [string]$StagingPath, [string]$ShareName, [string]$ShareFolder,
+  [string]$RestoreFrom, [string]$RestoreAs, [string]$RestoreRecoveryState, [string]$RestoreDataDir,
+  [string]$RestoreLogDir, [int]$IntervalHours, [int]$HourlyKeep, [int]$DailyKeepDays, [string]$Value)
+$PSBoundParameters | ConvertTo-Json -Compress
+'@
+  $arrive = {
+    param([string]$Arguments)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo('powershell.exe', ('-NoProfile -ExecutionPolicy Bypass -File "' + $echo + '" ' + $Arguments))
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $child = [System.Diagnostics.Process]::Start($psi)
+    $text = $child.StandardOutput.ReadToEnd()
+    $child.WaitForExit()
+    return ($text | ConvertFrom-Json)
+  }
+
+  $bs = [string][char]92
+  $unc = $bs + $bs + 'host' + $bs + 'share name' + $bs
+  $nasty = @(
+    'plain', 'with space', ('D:' + $bs + 'data dir' + $bs), ('C:' + $bs), $unc,
+    "O'Brien", 'say "hi"', ('x" -RestoreReplace "y'), ('ends with slash quote ' + $bs + '"'), 'a;b & c | d $(e) `f', '')
+  $app = $asm.GetType('SebApp')
+  $quote = $app.GetMethod('QuoteArg', $any)
+  Assert ($null -ne $quote) 'the app has one command-line quoting helper'
+  foreach ($v in ($nasty | Where-Object { $_ -ne '' })) {
+    $got = & $arrive ('-Value ' + $quote.Invoke($null, @([string]$v)))
+    Assert ($got.Value -ceq $v) ("arrives unchanged: " + $v)
+  }
+
+  $main = $asm.GetType('MainForm')
+  $setupArgs = $main.GetMethod('SetupArguments', $any)
+  $got = & $arrive $setupArgs.Invoke($null, @($unc, ('D:' + $bs + 'stage dir' + $bs), '6', '3', '7', $true))
+  Assert ($got.SharePath -ceq $unc) 'Save settings passes the share path exactly, spaces and trailing backslash included'
+  Assert ($got.StagingPath -ceq ('D:' + $bs + 'stage dir' + $bs)) 'and the staging folder'
+  Assert ($got.IntervalHours -eq 6 -and $got.DailyKeepDays -eq 7 -and $got.UseWindowsAuth.IsPresent) 'with the other settings intact'
+  $got = & $arrive $setupArgs.Invoke($null, @($unc, '', '6', '3', '7', $false))
+  Assert (-not $got.PSObject.Properties['StagingPath'] -and -not $got.PSObject.Properties['UseWindowsAuth']) 'an empty staging box and SQL auth add nothing'
+
+  $fullArgs = $main.GetMethod('FullInstallArguments', $any)
+  $got = & $arrive $fullArgs.Invoke($null, @('Sql Backups', ('C:' + $bs + 'Sql Backups' + $bs), '6', '3', '7'))
+  Assert ($got.ShareName -ceq 'Sql Backups' -and $got.ShareFolder -ceq ('C:' + $bs + 'Sql Backups' + $bs)) 'Full install passes the share name and folder exactly'
+
+  $panelType = $asm.GetType('OptionsPanel')
+  $panel = [Activator]::CreateInstance($panelType, $true)
+  $evil = 'db" -RestoreReplace "x'
+  $panelType.GetField('target', $any).GetValue($panel).Text = $evil
+  $panelType.GetField('dataDir', $any).GetValue($panel).Text = ('D:' + $bs + 'My Data' + $bs)
+  $panelType.GetField('logDir', $any).GetValue($panel).Text = ('L:' + $bs)
+  $media = $unc + "O'Brien.bak"
+  $got = & $arrive $panelType.GetMethod('BuildArguments', $any).Invoke($panel, @($media))
+  Assert (-not $got.PSObject.Properties['RestoreReplace']) 'a target name cannot switch on RestoreReplace by itself'
+  Assert ($got.RestoreAs -ceq $evil -and $got.RestoreFrom -ceq $media) 'restore target and media arrive exactly'
+  Assert ($got.RestoreDataDir -ceq ('D:' + $bs + 'My Data' + $bs) -and $got.RestoreLogDir -ceq ('L:' + $bs)) 'and so do the MOVE folders'
+
+  $appCode = (Get-ChildItem -LiteralPath $appDir -Filter *.cs | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n"
+  $handQuoted = [regex]::Matches($appCode, '-Restore(Inspect|Verify) \\"')
+  Assert ($handQuoted.Count -eq 0) 'inspect and verify do not hand-quote the media path'
 }
 finally {
   Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
