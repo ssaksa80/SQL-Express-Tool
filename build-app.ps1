@@ -93,6 +93,8 @@ $cscArgs = @(
   '/warnaserror-'
   '/reference:System.Windows.Forms.dll'
   '/reference:System.Drawing.dll'
+  # DPAPI, for handing the schedule account's password to the engine.
+  '/reference:System.Security.dll'
   # The engine answers the restore modes in JSON, because the caller is a program.
   # JavaScriptSerializer ships in the .NET Framework itself - no package, nothing to
   # vendor, and this tool redistributes no third-party code.

@@ -68,6 +68,11 @@
 param(
   [switch]$Setup,
   [switch]$Install,
+  # -Install / -Reschedule: run the schedule as this domain account instead of SYSTEM
+  # (SYSTEM = move it back). The password is prompted for, or read from -TaskSecretsFile
+  # (DPAPI CurrentUser JSON {Password} from the app, deleted after reading).
+  [string]$TaskUser,
+  [string]$TaskSecretsFile,
   [ValidateSet('Task', 'Service')]
   [string]$As = 'Task',
   [switch]$Run,
@@ -184,6 +189,9 @@ $script:SebTaskName    = 'SqlExpressBackup'
 $script:SebServiceName = 'SqlExpressBackup'
 $script:SebEventSource = 'SqlExpressBackup'
 $script:SebConfigDir   = $ConfigDir
+$script:SebTaskDecided  = $false
+$script:SebTaskAccount  = ''
+$script:SebTaskPassword = $null
 $script:SebCompression = 'unknown'   # unknown | on | off, probed once per pass
 
 # The ONLY config keys whose VALUES are ever printed. Everything else is reported
@@ -3916,6 +3924,205 @@ function Get-SebRunArguments {
   return ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" {1} -ConfigDir "{2}"' -f $ScriptPath, $tail, $ConfigDirectory)
 }
 
+# =====================================================================
+# Which account the schedule runs as
+# =====================================================================
+# SYSTEM is the default. It reaches a remote share as the COMPUTER account, which is
+# often not granted there, so the tasks that touch the share can instead run as a
+# domain account that is a local administrator here (the config folder and its sealed
+# credential are readable only by SYSTEM and Administrators).
+#
+# The password is handed to Task Scheduler and nowhere else: not config.json, not a
+# log, not a command line.
+
+function Get-SebTaskAccountName {
+  param([string]$Name)
+  $n = ([string]$Name).Trim()
+  if ($n -eq '') { return '' }
+  if ($n -imatch '^(SYSTEM|LocalSystem|NT AUTHORITY\\SYSTEM)$') { return 'SYSTEM' }
+  if ($n -notmatch '^([\w .\-]+\\[\w .\-]+\$?|[\w.\-]+@[\w\-]+(\.[\w\-]+)+)$') {
+    throw "'$n' is not an account name - use DOMAIN\user or user@domain (or SYSTEM)"
+  }
+  return $n
+}
+
+# Only a stored-password task counts: SYSTEM and service accounts need nothing from us.
+function Get-SebScheduledAccount {
+  param($Task)
+  if ($null -eq $Task) { return '' }
+  if ([string]$Task.Principal.LogonType -ne 'Password') { return '' }
+  return [string]$Task.Principal.UserId
+}
+
+# '' means SYSTEM. An existing account schedule is never put back to SYSTEM by
+# omission - the backups would stop reaching the share and nothing would say why.
+function Resolve-SebTaskAccount {
+  param([string]$Requested, [string]$Existing)
+  $wanted = Get-SebTaskAccountName $Requested
+  if ($wanted -eq 'SYSTEM') { return '' }
+  if ($wanted) { return $wanted }
+  if ($Existing) {
+    throw ("the schedule runs as $Existing, and re-registering it needs that password again. " +
+      "Pass -TaskUser DOMAIN\user (you are asked for the password), or -TaskUser SYSTEM to move it back to SYSTEM. " +
+      "Nothing has been changed.")
+  }
+  return ''
+}
+
+function Set-SebTaskIdentity {
+  param([string]$Account, [System.Security.SecureString]$Password)
+  if ($Account -and ($null -eq $Password -or $Password.Length -eq 0)) {
+    throw "an empty password is not accepted for $Account"
+  }
+  $script:SebTaskDecided = $true
+  $script:SebTaskAccount = [string]$Account
+  $script:SebTaskPassword = $Password
+}
+
+function Reset-SebTaskIdentity {
+  [CmdletBinding()]
+  param()
+  $script:SebTaskDecided = $false
+  $script:SebTaskAccount = ''
+  $script:SebTaskPassword = $null
+}
+
+# The one place a share-touching task is registered. "Decided" means -Install or
+# -Reschedule chose an identity. Without that (alert or offsite settings re-syncing
+# their task) an account task is left exactly as it is.
+function Register-SebTask {
+  param([string]$TaskName, $Action, $Trigger, $Settings)
+  if ($script:SebTaskAccount) {
+    $plain = (New-Object System.Net.NetworkCredential('', $script:SebTaskPassword)).Password
+    try {
+      [void](Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings `
+          -User $script:SebTaskAccount -Password $plain -RunLevel Highest -Force -ErrorAction Stop)
+    }
+    finally { $plain = $null }
+    return
+  }
+  if (-not $script:SebTaskDecided) {
+    $existing = Get-SebScheduledAccount (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)
+    if ($existing) {
+      Write-SebLog ('scheduled task "{0}" runs as {1} and was left unchanged - run -Reschedule -TaskUser to re-register it' -f $TaskName, $existing) 'WARN'
+      return
+    }
+  }
+  $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+  [void](Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $principal -Settings $Settings -Force)
+}
+
+# The script the account itself runs before anything is registered for it: is it a
+# local administrator, can it write to the share, and (Windows authentication only)
+# can it log in to SQL with the rights to back up. Writes OK or FAIL <reason>.
+function Get-SebAccountProbeBody {
+  param([string]$ProbeFile, [string]$ResultFile, [string]$DataSource, [switch]$SkipAdminCheck)
+  $p = Get-SebPsLiteral $ProbeFile
+  $r = Get-SebPsLiteral $ResultFile
+  $lines = @('$ErrorActionPreference = ''Stop''', 'try {')
+  if (-not $SkipAdminCheck) {
+    $lines += '  $who = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())'
+    $lines += '  if (-not $who.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) { throw ''this account is not a local administrator on this server'' }'
+  }
+  $lines += ('  Set-Content -LiteralPath ' + $p + ' -Value ''probe'' -Encoding ASCII')
+  $lines += ('  Remove-Item -LiteralPath ' + $p + ' -Force -ErrorAction SilentlyContinue')
+  if ($DataSource) {
+    $lines += '  $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder'
+    $lines += ('  $b[''Data Source''] = ' + (Get-SebPsLiteral $DataSource))
+    $lines += '  $b[''Integrated Security''] = $true'
+    $lines += '  $c = New-Object System.Data.SqlClient.SqlConnection($b.ConnectionString)'
+    $lines += '  $c.Open()'
+    $lines += '  $q = $c.CreateCommand()'
+    $lines += '  $q.CommandText = "SELECT CASE WHEN IS_SRVROLEMEMBER(''sysadmin'') = 1 OR IS_SRVROLEMEMBER(''dbcreator'') = 1 THEN 1 ELSE 0 END"'
+    $lines += '  if ([int]$q.ExecuteScalar() -ne 1) { throw ''this account can log in to SQL Server but is neither sysadmin nor dbcreator'' }'
+    $lines += '  $c.Dispose()'
+  }
+  $lines += ('  Set-Content -LiteralPath ' + $r + ' -Value ''OK'' -Encoding ASCII')
+  $lines += '}'
+  $lines += 'catch {'
+  $lines += ('  Set-Content -LiteralPath ' + $r + ' -Value ("FAIL " + $_.Exception.Message) -Encoding ASCII')
+  $lines += '}'
+  return $lines
+}
+
+function Test-SebTaskAccount {
+  param([string]$Share, [string]$DataSource, [int]$TimeoutSec = 120)
+  $taskName = 'SqlExpressBackup-AccountProbe'
+  $id = [Guid]::NewGuid().ToString('N')
+  $resultFile = Join-Path $script:SebConfigDir ('acctprobe-' + $id + '.txt')
+  $scriptFile = Join-Path $script:SebConfigDir ('acctprobe-' + $id + '.ps1')
+  $probeFile = Join-Path $Share ('.seb-accountprobe-' + $id + '.tmp')
+  Set-Content -LiteralPath $scriptFile -Encoding ASCII -Value (Get-SebAccountProbeBody -ProbeFile $probeFile -ResultFile $resultFile -DataSource $DataSource)
+  try {
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+      -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $scriptFile + '"')
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+    # A wrong password, or a policy that forbids stored passwords, throws right here.
+    $plain = (New-Object System.Net.NetworkCredential('', $script:SebTaskPassword)).Password
+    try {
+      [void](Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings `
+          -User $script:SebTaskAccount -Password $plain -RunLevel Highest -Force -ErrorAction Stop)
+    }
+    finally { $plain = $null }
+    Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
+
+    # Wait for the answer, not for the task state: just after Start the task can still
+    # read Ready, which looks exactly like finished.
+    $waited = 0
+    $text = ''
+    while ($waited -lt $TimeoutSec -and -not $text) {
+      Start-Sleep -Seconds 2
+      $waited += 2
+      if (Test-Path -LiteralPath $resultFile) { $text = ([string](Get-Content -LiteralPath $resultFile -Raw)).Trim() }
+    }
+    if ($text -eq 'OK') { return [pscustomobject]@{ Ok = $true; Detail = 'the account wrote to the share' } }
+    if (-not $text) {
+      return [pscustomobject]@{ Ok = $false; Detail = 'the probe task gave no answer - check the account has "Log on as a batch job" and is a local administrator' }
+    }
+    return [pscustomobject]@{ Ok = $false; Detail = ($text -replace '^FAIL\s*', '') }
+  }
+  finally {
+    try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+    Remove-Item -LiteralPath $scriptFile -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
+  }
+}
+
+# Choose the identity for -Install / -Reschedule and prove it works before anything
+# is written or unregistered.
+function Initialize-SebTaskIdentity {
+  param([string]$Requested, [string]$Existing, $Config, [string]$SecretsFile)
+  try {
+    $account = Resolve-SebTaskAccount -Requested $Requested -Existing $Existing
+    if (-not $account) { Set-SebTaskIdentity -Account ''; return }
+
+    $secure = $null
+    if ($SecretsFile) {
+      $secrets = Read-SebAlertSecretsFile -Path $SecretsFile
+      $secure = New-Object System.Security.SecureString
+      foreach ($ch in ([string]$secrets['Password']).ToCharArray()) { $secure.AppendChar($ch) }
+      $secrets = $null
+    }
+    else {
+      $secure = Read-Host ('Password for ' + $account) -AsSecureString
+    }
+    Set-SebTaskIdentity -Account $account -Password $secure
+
+    $dataSource = ''
+    if ($Config.UseWindowsAuth) { $dataSource = [string]$Config.DataSource }
+    Write-SebLog ('checking {0} can run the backup before anything is registered' -f $account)
+    $probe = Test-SebTaskAccount -Share ([string]$Config.SharePath) -DataSource $dataSource
+    if (-not $probe.Ok) {
+      Reset-SebTaskIdentity
+      throw ("$account cannot run the schedule: " + $probe.Detail + '. Nothing has been changed.')
+    }
+    Write-SebLog ('{0} is able to run the backup' -f $account)
+  }
+  finally {
+    if ($SecretsFile) { Remove-Item -LiteralPath $SecretsFile -Force -ErrorAction SilentlyContinue }
+  }
+}
+
 function Get-SebScheduleState {
   $task = Get-ScheduledTask -TaskName $script:SebTaskName -ErrorAction SilentlyContinue
   $service = Get-Service -Name $script:SebServiceName -ErrorAction SilentlyContinue
@@ -4014,10 +4221,9 @@ function Sync-SebRestoreTestTask {
   $arguments = ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -TestRestore -ConfigDir "{1}"' -f $ScriptPath, $ConfigDirectory)
   $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments
   $trigger = New-ScheduledTaskTrigger -Daily -At ([datetime]::ParseExact($at, 'HH:mm', [System.Globalization.CultureInfo]::InvariantCulture))
-  $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
   $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 6)
-  [void](Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force)
+  Register-SebTask -TaskName $name -Action $action -Trigger $trigger -Settings $settings
   Write-SebLog ('scheduled task "{0}" registered - a restore test daily at {1}' -f $name, $at)
   return $true
 }
@@ -4045,10 +4251,9 @@ function Sync-SebOffsiteTask {
   $every = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(11) -RepetitionInterval (New-TimeSpan -Minutes 30)
   $boot = New-ScheduledTaskTrigger -AtStartup
   $boot.Delay = 'PT15M'
-  $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
   $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 6)
-  [void](Register-ScheduledTask -TaskName $name -Action $action -Trigger @($every, $boot) -Principal $principal -Settings $settings -Force)
+  Register-SebTask -TaskName $name -Action $action -Trigger @($every, $boot) -Settings $settings
   Write-SebLog ('scheduled task "{0}" registered - offsite copy every 30 minutes' -f $name)
   return $true
 }
@@ -4084,15 +4289,15 @@ function Install-SebTask {
   $repeating = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Hours $Hours)
   $atStartup = New-ScheduledTaskTrigger -AtStartup
 
-  $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
   $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -ExecutionTimeLimit (New-TimeSpan -Hours $Hours) `
     -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 15)
 
-  [void](Register-ScheduledTask -TaskName $script:SebTaskName -Action $action `
-      -Trigger @($repeating, $atStartup) -Principal $principal -Settings $settings -Force)
-  Write-SebLog ('scheduled task "{0}" registered - every {1} hour(s) as SYSTEM, and at every boot' -f $script:SebTaskName, $Hours)
+  Register-SebTask -TaskName $script:SebTaskName -Action $action -Trigger @($repeating, $atStartup) -Settings $settings
+  $runsAs = 'SYSTEM'
+  if ($script:SebTaskAccount) { $runsAs = $script:SebTaskAccount }
+  Write-SebLog ('scheduled task "{0}" registered - every {1} hour(s) as {2}, and at every boot' -f $script:SebTaskName, $Hours, $runsAs)
 
   # A second SYSTEM task, registered ONLY for a Full-recovery install: -BackupLog
   # takes a transaction-log backup every few minutes, so the recovery point never
@@ -4120,8 +4325,7 @@ function Install-SebTask {
       -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
       -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
 
-    [void](Register-ScheduledTask -TaskName $logTaskName -Action $logAction `
-        -Trigger $logTrigger -Principal $principal -Settings $logSettings -Force)
+    Register-SebTask -TaskName $logTaskName -Action $logAction -Trigger $logTrigger -Settings $logSettings
     Write-SebLog ('scheduled task "{0}" registered - every {1} minute(s), transaction-log backups for Full-recovery databases' -f $logTaskName, $logMinutes)
   }
   # The dead-man check follows the alert config: present only while something can receive it.
@@ -4427,7 +4631,9 @@ function Invoke-SebSetup {
 # Quote a string for a PowerShell single-quoted literal.
 function Get-SebPsLiteral {
   param([string]$Text)
-  return "'" + ($Text -replace "'", "''") + "'"
+  # Not just the ASCII quote: PowerShell also ends a single-quoted string at the
+  # typographic ones, so a path carrying one would run whatever followed it.
+  return "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Text) + "'"
 }
 
 # Can the account that will ACTUALLY run the backups write to the share?
@@ -5829,6 +6035,10 @@ try {
     if ($schedule.TaskPresent -or $schedule.ServicePresent) {
       throw ('already scheduled (task={0}, service={1}). Run -Uninstall first; a host must not carry both.' -f $schedule.TaskState, $schedule.ServiceState)
     }
+    if ($As -eq 'Service' -and (Get-SebTaskAccountName $TaskUser) -notin @('', 'SYSTEM')) {
+      throw '-TaskUser works with -As Task only; the service runs as LocalSystem'
+    }
+    Initialize-SebTaskIdentity -Requested $TaskUser -Existing '' -Config $config -SecretsFile $TaskSecretsFile
     $scriptPath = Get-SebScriptPath
     if ($As -eq 'Task') {
       Install-SebTask -ScriptPath $scriptPath -ConfigDirectory $script:SebConfigDir -Hours ([int]$config.IntervalHours)
@@ -5871,16 +6081,18 @@ try {
     }
     if ($PSBoundParameters.ContainsKey('RestoreTesting')) { Add-Member -InputObject $config -MemberType NoteProperty -Name 'RestoreTesting' -Value ($RestoreTesting -eq 'On') -Force }
     if ($PSBoundParameters.ContainsKey('RestoreTestTime')) { Add-Member -InputObject $config -MemberType NoteProperty -Name 'RestoreTestTime' -Value $RestoreTestTime -Force }
-    Write-SebConfig -Config $config
     $schedule = Get-SebScheduleState
+    if ($schedule.ServicePresent -and (Get-SebTaskAccountName $TaskUser) -notin @('', 'SYSTEM')) {
+      throw '-TaskUser works with a scheduled task only; this host runs the backup as a service'
+    }
+    $existingAccount = Get-SebScheduledAccount (Get-ScheduledTask -TaskName $script:SebTaskName -ErrorAction SilentlyContinue)
+    Initialize-SebTaskIdentity -Requested $TaskUser -Existing $existingAccount -Config $config -SecretsFile $TaskSecretsFile
+    Write-SebConfig -Config $config
     $scriptPath = Get-SebScriptPath
     if ($schedule.ServicePresent) {
       Install-SebService -ScriptPath $scriptPath -ConfigDirectory $script:SebConfigDir -Hours ([int]$config.IntervalHours) -Nssm (Resolve-SebNssm -Explicit $NssmPath)
     }
     else {
-      if ($schedule.TaskPresent) {
-        try { Unregister-ScheduledTask -TaskName $script:SebTaskName -Confirm:$false -ErrorAction SilentlyContinue } catch { }
-      }
       Install-SebTask -ScriptPath $scriptPath -ConfigDirectory $script:SebConfigDir -Hours ([int]$config.IntervalHours)
     }
     # Reconcile the log task after either install path: switching away from Full removes it.
@@ -6091,6 +6303,7 @@ try {
     }
   }
   elseif ($FullInstall) {
+    if ($TaskUser) { throw '-FullInstall schedules as SYSTEM; afterwards run -Reschedule -TaskUser to move it to an account' }
     Assert-SebElevated -Mode 'FullInstall'
     Write-Host ''
     Write-Host '== 1/5  local share ==================================================='
@@ -6632,6 +6845,8 @@ catch {
   }
 }
 finally {
+  # Whatever path got here, including a refusal before it was read.
+  if ($TaskSecretsFile) { Remove-Item -LiteralPath $TaskSecretsFile -Force -ErrorAction SilentlyContinue }
   if ($null -ne $mutex) {
     try { $mutex.ReleaseMutex() } catch { }
     $mutex.Dispose()
