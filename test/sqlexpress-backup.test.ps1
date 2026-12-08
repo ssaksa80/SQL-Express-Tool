@@ -2354,11 +2354,35 @@ try {
     Assert ($m -like '*very common password*') "the common base '$pwWord', with digits after it, is refused ($m)"
     if ($m.IndexOf($pwTyped, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $pwEchoed += $pwTyped }
   }
+  # The same bases in their usual disguise: a symbol standing in for a letter (@ for a, $ for s, ! for i) is
+  # the same password. Each input is 12 or more characters and clears every other rule, and the plain
+  # blocklist accepts it, so only the symbol fold (or, for the last three, the separators) can refuse it.
+  foreach ($pwLeet in @(
+      @('P@ssw0rd1234',    '@ for a, the digit form passw0rd, digits behind it'),
+      @('Pa$$word2026',    '$ for s'),
+      @('Adm!n20262027',   '! for i'),
+      @('Ch@ngeMe12345',   '@ again, in mixed case'),
+      @('P@$$w0rd2026',    'two of the symbols at once'),
+      @('!loveyou-2026',   'a symbol as the very first character'),
+      @('$ql$erver2026',   'the contextual words disguise too'),
+      @('Pa$$word-2026',   'a hyphen between the base and the year'),
+      @('Password-2026',   'separators help nobody, disguise or none'),
+      @('database_2026.07', 'an underscore and a dot'),
+      @('Welcome 2026 08', 'spaces')
+    )) {
+    $m = & $pwVerdict $pwLeet[0]
+    Assert ($m -like '*very common password*') "the common base '$($pwLeet[0])' ($($pwLeet[1])) is refused ($m)"
+    if ($m.IndexOf($pwLeet[0], [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $pwEchoed += $pwLeet[0] }
+  }
+  # Digit look-alikes (0 for o, 3 for e, ...) are deliberately NOT folded: the blocklist carries the digit
+  # forms that matter (passw0rd, 123456, abc123) and a digit at either end is ignored already, so folding every
+  # digit as well would refuse far more than it should. A stated limit of the screen, not an endorsement.
+  Assert ((& $pwVerdict 'w3lc0me-2026') -ceq '') 'digit look-alikes are not folded: w3lc0me-2026 is not the blocklisted welcome'
   Assert ($pwEchoed.Count -eq 0) 'a refusal never repeats the passphrase it refused'
 
   # What must NOT be refused matters as much. A blocklisted word is a match only when it is the whole
-  # passphrase (digits aside) - never because it is a part of a longer one - and no mix of character
-  # classes is demanded.
+  # passphrase (digits and separators aside, symbols folded) - never because it is a part of a longer
+  # one, disguised or not - and no mix of character classes is demanded.
   foreach ($pwGood in @(
       'correct-horse-battery-staple-9',
       'my-nightly-backup-vault-7xQ',            # holds a blocklisted word, only as a part of it
@@ -2366,7 +2390,10 @@ try {
       'a long enough passphrase',               # the one the escrow tests above rely on
       'abcdefabcdef',                           # exactly 6 different characters is enough
       'quietmuddyfoxes',                        # lower-case letters and nothing else
-      '730581946205'                            # digits and nothing else
+      '730581946205',                           # digits and nothing else
+      'vault@nightly-7xQ',                      # an incidental symbol that folds to no blocklisted base
+      'staple-p@ssword-giraffe',                # a disguised blocklisted word, but only as a part of the passphrase
+      'v@ult$nightly!-7xQ'                      # all three symbols, none of them making a blocklisted base
     )) {
     $m = & $pwVerdict $pwGood
     Assert ($m -ceq '') "the passphrase '$pwGood' is accepted ($m)"

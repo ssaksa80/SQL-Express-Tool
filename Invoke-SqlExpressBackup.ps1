@@ -962,12 +962,20 @@ function Get-SebRecoveryKek {
 }
 
 # The passphrases attackers try first. One of these is a match when it is the WHOLE passphrase, with or
-# without digits before and after it ('Password1234', '2024backup') - never when it is merely a part of a
-# longer one: 'my-nightly-backup-vault-7xQ' is a good passphrase. Lower case; matched without regard to case.
+# without digits and separators (- _ . and space) before and after it ('Password1234', '2024-backup'), and
+# in its usual symbol disguise (below) - never when it is merely a part of a longer one:
+# 'my-nightly-backup-vault-7xQ' is a good passphrase. Lower case; matched without regard to case.
 $script:SebPassphraseBlocklist = @(
   'password', 'passw0rd', 'qwerty', 'letmein', 'admin', 'welcome', 'iloveyou', 'changeme', '123456', 'abc123',
   'sqlserver', 'sqlexpress', 'backup', 'database'
 )
+
+# The symbols that stand in for a letter in the usual disguises of a common password: p@ssword, pa$$word,
+# adm!n. They are folded to that letter before the blocklist match, so a disguised base is the same
+# password. Digits (0 for o, 3 for e, ...) are deliberately NOT folded: the blocklist already carries the
+# digit forms that matter (passw0rd, 123456, abc123), a digit at either end is ignored anyway, and folding
+# every digit as well would only risk refusing a passphrase that merely contains one.
+$script:SebPassphraseSymbolFold = @(@('@', 'a'), @('$', 's'), @('!', 'i'))
 
 # True when every character is the next one up - or every one the next one down - in the digits 0-9 or in
 # the letters a-z (case ignored), wrapping at the end: 9 then 0, z then a. So 123456789012, which runs on
@@ -1001,7 +1009,8 @@ function Test-SebCharacterRun {
 # two UTF-16 units but one character once composed, and the gate must count what the derivation sees.
 #   - at least 12 characters, and at least 6 different ones (so one character repeated is refused too);
 #   - not a straight run that covers the whole passphrase (Test-SebCharacterRun);
-#   - not a blocklisted base, digits around it aside (the list above);
+#   - not a blocklisted base: digits and separators around it are ignored, and a symbol standing in for
+#     a letter (@ $ !) counts as that letter (the two lists above);
 #   - not dominated by the host name or the instance name: one of them, counted in all its occurrences,
 #     making up MORE THAN HALF of the passphrase. Both are in the share's folder names and in the escrow
 #     itself, so anyone who can read the share has them. A name that is merely a part of a longer
@@ -1020,8 +1029,13 @@ function Test-SebPassphrase {
   if ($seen.Count -lt 6) { throw 'the passphrase repeats too few different characters - it needs at least 6 different ones (a few unrelated words strung together is easy to remember and hard to guess)' }
   if (Test-SebCharacterRun $text) { throw 'the passphrase is a straight run of consecutive characters (like 123456 or abcdef), which is among the first things anyone tries - use a few unrelated words instead' }
   $lower = $text.ToLowerInvariant()
+  # The blocklist is matched on the symbol-folded form, built from the NFC text like every other rule. It
+  # differs from $lower only where a symbol stood in for a letter and no list entry holds a symbol, so it
+  # matches everything the plain form would, and the host screen below keeps the form as typed.
+  $folded = $lower
+  foreach ($pair in $script:SebPassphraseSymbolFold) { $folded = $folded.Replace($pair[0], $pair[1]) }
   $common = ($script:SebPassphraseBlocklist | ForEach-Object { [regex]::Escape($_) }) -join '|'
-  if ($lower -match ('^[0-9]*(?:' + $common + ')[0-9]*$')) { throw 'the passphrase is a very common password (digits before or after it do not help) - use a few unrelated words instead' }
+  if ($folded -match ('^[0-9 ._-]*(?:' + $common + ')[0-9 ._-]*$')) { throw 'the passphrase is a very common password - digits or separators around it, or @ $ ! standing in for letters, do not change that - use a few unrelated words instead' }
   foreach ($context in @(@('host name', $HostName), @('instance name', $InstanceLabel))) {
     $name = ([string]$context[1]).Trim().ToLowerInvariant()
     if ($name -eq '') { continue }   # an empty needle is an error to String.Replace, and screens nothing
