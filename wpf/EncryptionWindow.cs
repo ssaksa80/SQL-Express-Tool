@@ -164,13 +164,19 @@ class EncryptionWindow
         try { file = AlertsWindow.WriteSecretsFile(secrets); }
         catch (Exception ex) { Flash("Could not prepare the passphrase for hand-off: " + ex.Message); return; }
         string lastJson = null;
-        RunJob("--setup-encryption \"" + file + "\"" + (rotate ? " --rotate" : ""), rotate ? "Making a new key" : "Setting up encryption",
+        // The elevated engine writes the recovery key here (DPAPI CurrentUser); it never
+        // goes through the job's stdout or its seb-job log.
+        string keyFile = Path.Combine(Path.GetTempPath(), "seb-recovery-" + Guid.NewGuid().ToString("N") + ".bin");
+        RunJob("--setup-encryption \"" + file + "\"" + (rotate ? " --rotate" : "") + " --recovery-out \"" + keyFile + "\"", rotate ? "Making a new key" : "Setting up encryption",
             delegate(string json) { lastJson = json; },
             delegate(bool ok)
             {
                 AlertsWindow.DeleteQuietly(file);
                 pass1.Clear(); pass2.Clear();
-                string key = Engine.JsonField(lastJson, "RecoveryKey");
+                string key = ok ? AlertsWindow.ReadRecoveryKeyFile(keyFile) : "";
+                AlertsWindow.DeleteQuietly(keyFile);
+                // An engine that predates the out-file prints the key in its result instead.
+                if (key.Length == 0) { key = Engine.JsonField(lastJson, "RecoveryKey"); }
                 if (ok && key.Length > 0)
                 {
                     revealText.Text = key;
