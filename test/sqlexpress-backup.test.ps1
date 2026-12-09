@@ -3010,4 +3010,28 @@ foreach ($job in @('--configure-alerts', '--test-alert', '--clear-alerts', '--te
   Assert ($appSrc -match [regex]::Escape('"' + $job + '"')) "App.cs handles the $job job"
 }
 
+# --- T7: encryption-established is readable unelevated from public.json ---
+$t7Dir = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-t7-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $t7Dir -Force | Out-Null
+$t7Saved = $script:SebConfigDir
+try {
+  $script:SebConfigDir = $t7Dir
+  $pub = Get-SebPublicPath
+  (@{ DataSource = 'fake-inst'; SharePath = 'C:ake\share'; EncryptBackups = $true; ActiveKeyId = 'abcd0000abcd0000' } | ConvertTo-Json) | Set-Content -LiteralPath $pub -Encoding ASCII
+  $cfgP = Get-SebConfigPath
+  if (Test-Path -LiteralPath $cfgP) { Remove-Item -LiteralPath $cfgP -Force }
+  $ctx7 = Read-SebRestoreContext
+  Assert ($ctx7.ActiveKeyId -eq 'abcd0000abcd0000') 'the restore context surfaces ActiveKeyId from public.json (unelevated)'
+  Assert ($ctx7.EncryptBackups -eq $true) 'the restore context surfaces EncryptBackups from public.json'
+  Assert (Test-SebEncryptionEstablished $ctx7) 'that context reads as established'
+  (@{ DataSource = 'fake-inst'; SharePath = 'C:ake\share'; EncryptBackups = $false } | ConvertTo-Json) | Set-Content -LiteralPath $pub -Encoding ASCII
+  $ctx8 = Read-SebRestoreContext
+  Assert ($ctx8.EncryptBackups -eq $false -and $ctx8.ActiveKeyId -eq '') 'absent key / false flag default to off and empty'
+  Assert (-not (Test-SebEncryptionEstablished $ctx8)) 'a never-encrypted instance reads as not established'
+  Assert (Test-SebEncryptionEstablished ([pscustomobject]@{ EncryptBackups = $false; ActiveKeyId = 'k1' })) 'a key id alone counts as established'
+  Assert (Test-SebEncryptionEstablished ([pscustomobject]@{ EncryptBackups = $true; ActiveKeyId = '' })) 'the flag alone counts as established'
+  Assert (-not (Test-SebEncryptionEstablished $null)) 'a null context is not established'
+}
+finally { $script:SebConfigDir = $t7Saved; Remove-Item -LiteralPath $t7Dir -Recurse -Force -ErrorAction SilentlyContinue }
+
 Write-Host 'ALL PASS'

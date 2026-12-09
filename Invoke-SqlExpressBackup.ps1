@@ -5080,11 +5080,32 @@ function Write-SebCheck {
 # about what the operation needs. config.json is deliberately locked to SYSTEM and
 # Administrators because it holds sealed credentials; public.json carries the same
 # instance and share paths for exactly this kind of reader.
+# The two encryption fields from config.json or public.json (both carry them), defaulting to
+# off / none when absent so a never-encrypted instance reads cleanly.
+function Get-SebEncryptionMarker {
+  param($Source)
+  $enc = $false; $id = ''
+  if ($null -ne $Source) {
+    if ($Source.PSObject.Properties['EncryptBackups'] -and $null -ne $Source.EncryptBackups) { $enc = [bool]$Source.EncryptBackups }
+    if ($Source.PSObject.Properties['ActiveKeyId'] -and $null -ne $Source.ActiveKeyId) { $id = [string]$Source.ActiveKeyId }
+  }
+  return [pscustomobject]@{ Encrypt = $enc; KeyId = $id }
+}
+
+# Encryption is "established" once it was switched on or a key was ever made. Restore (T8)
+# reads this to refuse plaintext/unauthenticated sets - from public.json, without elevation.
+function Test-SebEncryptionEstablished {
+  param($Context)
+  if ($null -eq $Context) { return $false }
+  $m = Get-SebEncryptionMarker $Context
+  return ($m.Encrypt -or $m.KeyId -ne '')
+}
+
 function Read-SebRestoreContext {
   $ctx = $null
   try {
     $cfg = Read-SebConfig
-    $ctx = [pscustomobject]@{ DataSource = [string]$cfg.DataSource; SharePath = [string]$cfg.SharePath }
+    $ctx = [pscustomobject]@{ DataSource = [string]$cfg.DataSource; SharePath = [string]$cfg.SharePath; EncryptBackups = (Get-SebEncryptionMarker $cfg).Encrypt; ActiveKeyId = (Get-SebEncryptionMarker $cfg).KeyId }
   }
   catch {
     $p = Get-SebPublicPath
@@ -5092,7 +5113,7 @@ function Read-SebRestoreContext {
       throw 'no configuration found. Run -Setup first, or start the console as an administrator if the settings exist but cannot be read.'
     }
     $j = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
-    $ctx = [pscustomobject]@{ DataSource = [string]$j.DataSource; SharePath = [string]$j.SharePath }
+    $ctx = [pscustomobject]@{ DataSource = [string]$j.DataSource; SharePath = [string]$j.SharePath; EncryptBackups = (Get-SebEncryptionMarker $j).Encrypt; ActiveKeyId = (Get-SebEncryptionMarker $j).KeyId }
   }
   # -SharePath on a restore mode reads backups from another folder with the share's layout -
   # the one -FetchOffsite fills from the immutable copy when the real share is gone.
@@ -6582,6 +6603,7 @@ try {
     Write-Host '   can restore these backups (-ImportEncryptionKey). Without either, nobody can.'
     Write-Host '========================================================================='
     if (-not $onShare) { Write-Host '   (the key escrow will be copied to the share by the next backup pass)' }
+    Write-SebPublicSummary -Config $config -State (Read-SebState)   # refresh the unelevated 'established' marker now (covers -RotateKey)
     Write-Host (ConvertTo-Json @{ Ok = $true; KeyId = $keyId; RecoveryKey = $recoveryText; EscrowOnShare = $onShare } -Compress)
     [System.Array]::Clear($dataKey, 0, $dataKey.Length); [System.Array]::Clear($recovery, 0, $recovery.Length)
   }
@@ -6635,6 +6657,9 @@ try {
       Add-Member -InputObject $cfgNow -MemberType NoteProperty -Name 'ActiveKeyId' -Value ([string]$newest.KeyId) -Force
       Write-SebConfig -Config $cfgNow
     }
+    $cfgFinal = $null
+    try { $cfgFinal = Read-SebConfig } catch { }
+    if ($null -ne $cfgFinal) { Write-SebPublicSummary -Config $cfgFinal -State (Read-SebState) }
     Write-SebLog ('imported encryption key(s): {0}' -f ($imported -join ', '))
     foreach ($x in $failed) { Write-SebLog ('not imported - {0}' -f $x) 'WARN' }
     Write-Host (ConvertTo-Json @{ Ok = $true; Imported = @($imported); NotImported = @($failed) } -Compress)
