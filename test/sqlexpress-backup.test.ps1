@@ -2363,6 +2363,7 @@ try {
   Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\deep\H\I\APPDB\hourly\x.bak.enc" -SharePath $share)) 'a deeper path is not mistaken for a slot (no parent-walk)'
   Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\H\I\hourly\x.bak.enc" -SharePath $share)) 'a path one level short is not a slot'
   Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\H\I\APPDB\hourly\..\..\x.bak" -SharePath $share)) 'a dot-dot path is not a slot'
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\H\I\..\hourly\x.bak.enc" -SharePath $share)) 'a dot-dot at the database position is caught by the dot-dot guard, not just by the segment count (exactly 5 segments)'
   Assert ($null -eq (Resolve-SebExpectedFromPath -Path "${share}X\H\I\APPDB\hourly\x.bak" -SharePath $share)) 'a sibling folder sharing the share name prefix is not under the share'
   Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\H\I\APPDB\hourly\x.bak" -SharePath '')) 'no share path resolves to no slot'
   # the REAL restore path: Resolve-SebRestoreSource derives the slot from the path and enforces it
