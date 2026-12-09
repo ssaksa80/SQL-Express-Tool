@@ -2859,12 +2859,27 @@ function Protect-SebCurrentUserJson {
   finally { [System.Array]::Clear($plain, 0, $plain.Length) }
 }
 
+# Writes the recovery key to the out-file and reads it back through DPAPI to prove the app
+# will be able to. Called BEFORE anything is persisted, so a failure leaves nothing behind.
+function Write-SebRecoveryKeyFile {
+  param([string]$RecoveryText, [string]$OutFile)
+  Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
+  try {
+    $dir = Split-Path -Parent $OutFile
+    if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir -PathType Container)) { throw ('the folder {0} does not exist' -f $dir) }
+    Protect-SebCurrentUserJson -Data @{ RecoveryKey = $RecoveryText } -Path $OutFile
+    $raw = ([System.IO.File]::ReadAllText($OutFile)).Trim()
+    $bytes = [System.Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($raw), $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    $back = ([System.Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json).RecoveryKey
+    if ([string]$back -cne $RecoveryText) { throw 'the file read back does not hold the key that was written' }
+  }
+  catch { throw ('could not write/verify the recovery-key out-file {0}: {1}' -f $OutFile, $_.Exception.Message) }
+}
 # The one-time recovery key output of -SetupEncryption / -RotateKey. With an out-file the
-# key goes only there (DPAPI) - never to stdout, which the elevated job's log captures.
+# key goes only to the file (already written by Write-SebRecoveryKeyFile) - never to stdout, which the elevated job's log captures.
 function Write-SebRecoveryKeyOutput {
   param([string]$RecoveryText, [string]$KeyId, [bool]$OnShare, [string]$OutFile = '')
   if (-not [string]::IsNullOrWhiteSpace($OutFile)) {
-    Protect-SebCurrentUserJson -Data @{ RecoveryKey = $RecoveryText } -Path $OutFile
     Write-Host ''
     Write-Host '== The recovery key was handed to the app (protected for this Windows user). =='
     if (-not $OnShare) { Write-Host '   (the key escrow will be copied to the share by the next backup pass)' }
@@ -6656,6 +6671,8 @@ try {
     Test-SebPassphrase $passphrase -HostName $env:COMPUTERNAME -InstanceLabel ([string]$config.InstanceName)
     $dataKey = New-SebRandomBytes 32
     $recovery = New-SebRandomBytes 32
+    $recoveryText = Format-SebRecoveryKey $recovery
+    if (-not [string]::IsNullOrWhiteSpace($RecoveryKeyOutFile)) { Write-SebRecoveryKeyFile -RecoveryText $recoveryText -OutFile $RecoveryKeyOutFile }   # before anything is persisted: a failure leaves nothing behind
     $escrow = New-SebEscrow -DataKey $dataKey -Passphrase $passphrase -RecoveryKey $recovery -InstanceLabel ([string]$config.InstanceName)
     $keyId = [string]$escrow.KeyId
     $ring = @{}
@@ -6667,7 +6684,6 @@ try {
     Add-Member -InputObject $config -MemberType NoteProperty -Name 'EncryptBackups' -Value $true -Force
     Write-SebConfig -Config $config
     $onShare = Sync-SebEscrowToShare -Config $config
-    $recoveryText = Format-SebRecoveryKey $recovery
     Write-SebLog ('encryption set up: key {0}; new backups are encrypted{1}' -f $keyId, $(if ($existingId -ne '') { ' (rotated from ' + $existingId + ', kept for older backups)' } else { '' }))
     Write-SebRecoveryKeyOutput -RecoveryText $recoveryText -KeyId $keyId -OnShare ([bool]$onShare) -OutFile $RecoveryKeyOutFile
     Write-SebPublicSummary -Config $config -State (Read-SebState)   # refresh the unelevated 'established' marker now (covers -RotateKey)

@@ -2849,6 +2849,7 @@ try {
   Assert ($rkBack -match 'ABCD1234') 'hardening T10: it round-trips under DPAPI CurrentUser with no entropy'
   Assert ((($rkBack | ConvertFrom-Json).RecoveryKey) -ceq $rkFake) 'hardening T10: the blob is a flat JSON object with a RecoveryKey field'
   Remove-Item -LiteralPath $rkPath -Force
+  Write-SebRecoveryKeyFile -RecoveryText $rkFake -OutFile $rkPath
   $rkOut = Write-SebRecoveryKeyOutput -RecoveryText $rkFake -KeyId 'k1' -OnShare $true -OutFile $rkPath 6>&1 | Out-String
   Assert ($rkOut -notmatch 'ABCD1234') 'hardening T10: with -RecoveryKeyOutFile the key is on neither stdout nor the JSON result'
   Assert ($rkOut -match '"Ok":true' -and $rkOut -match '"KeyId":"k1"' -and $rkOut -notmatch 'RecoveryKey') 'hardening T10: the JSON result is still emitted, without a RecoveryKey field'
@@ -2858,6 +2859,16 @@ try {
   Assert ($rkOut -match 'ABCD1234-FAKE' -and $rkOut -match '"RecoveryKey"') 'hardening T10: without the parameter the console path is unchanged (key printed and in the JSON)'
   $rkBody = (($pfClauses | Where-Object { $_.Item1.Extent.Text -eq '$SetupEncryption' } | Select-Object -First 1).Item2.Extent.Text)
   Assert ($rkBody -match 'Write-SebRecoveryKeyOutput' -and $rkBody -match '-OutFile \$RecoveryKeyOutFile') 'hardening T10: the -SetupEncryption handler (and so -RotateKey) routes through the out-file branch'
+  $rkThrew = ''
+  try { Write-SebRecoveryKeyFile -RecoveryText $rkFake -OutFile "$encRoot\no-such-dir\rk.bin" } catch { $rkThrew = $_.Exception.Message }
+  Assert ($rkThrew -like 'could not write/verify the recovery-key out-file*') 'hardening T10 fix: a missing parent folder fails early with a clear error'
+  $rkClause = ($pfClauses | Where-Object { $_.Item1.Extent.Text -eq '$SetupEncryption' } | Select-Object -First 1).Item2
+  $rkNames = @($rkClause.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { @{ N = $_.GetCommandName(); O = $_.Extent.StartOffset } })
+  $rkWriteAt = ($rkNames | Where-Object { $_.N -eq 'Write-SebRecoveryKeyFile' } | Select-Object -First 1).O
+  $rkRingAt = ($rkNames | Where-Object { $_.N -eq 'Write-SebKeyring' } | Select-Object -First 1).O
+  $rkEscAt = ($rkNames | Where-Object { $_.N -eq 'Write-SebEscrowFile' } | Select-Object -First 1).O
+  $rkCfgAt = ($rkNames | Where-Object { $_.N -eq 'Write-SebConfig' } | Select-Object -First 1).O
+  Assert ($null -ne $rkWriteAt -and $rkWriteAt -lt $rkRingAt -and $rkWriteAt -lt $rkEscAt -and $rkWriteAt -lt $rkCfgAt) 'hardening T10 fix: in -SetupEncryption the out-file is written and verified BEFORE keyring, escrow and config are persisted'
 }
 finally { Remove-Item -LiteralPath $encRoot -Recurse -Force -ErrorAction SilentlyContinue }
 
