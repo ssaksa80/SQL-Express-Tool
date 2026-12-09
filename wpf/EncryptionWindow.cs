@@ -186,6 +186,14 @@ class EncryptionWindow
                     revealCard.BringIntoView();
                     log.SetTitle("Encryption is on - store the recovery key above");
                 }
+                else if (ok)
+                {
+                    // Set up, but the key never reached us (e.g. the job ran under another Windows
+                    // account, so its DPAPI file is not ours to open). Say so rather than show nothing.
+                    log.Visibility = Visibility.Visible;
+                    log.SetTitle("Encryption is on - but no recovery key to store");
+                    log.SetLines(new string[] { "Encryption is set up, but the one-time recovery key could not be read back (this can happen if setup was elevated under a different Windows account). Run setup again, or rotate the key, to get a fresh recovery key to store." });
+                }
                 if (ok && onDone != null) { onDone(); }
             });
     }
