@@ -872,6 +872,70 @@ function Protect-SebFile {
   }
 }
 
+# The slot a backup file sits in, read from its PATH: only a file at exactly
+# <SharePath>\<host>\<instance>\<database>\<hourly|daily|diff|log>\<file> has one. Anchored under the
+# given share and a valid KIND folder - never a walk up from the file, which a deep or spoofed path could
+# steer. Anything else (a lone file, another layout, a dot-dot path) has no slot and returns $null.
+function Resolve-SebExpectedFromPath {
+  param([string]$Path, [string]$SharePath)
+  if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($SharePath)) { return $null }
+  $bs = [string][char]92
+  $p = $Path.Replace('/', $bs)
+  $roots = @($SharePath.Replace('/', $bs).TrimEnd([char]92))
+  $local = [string](Resolve-SebLocalShare -Root $roots[0])   # a UNC to this host may be listed by its folder
+  if ($local -ne '' -and $local -ne $roots[0]) { $roots += $local.TrimEnd([char]92) }
+  foreach ($root in $roots) {
+    if ($root -eq '') { continue }
+    if (-not $p.StartsWith($root + $bs, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+    $segs = @($p.Substring($root.Length + 1).Split([char]92))
+    if ($segs.Count -ne 5) { continue }
+    $bad = $false
+    foreach ($s in $segs) { if ($s -eq '' -or $s -eq '.' -or $s -eq '..') { $bad = $true } }
+    if ($bad) { continue }
+    if (@('hourly', 'daily', 'diff', 'log') -notcontains $segs[3].ToLowerInvariant()) { continue }
+    return @{ Host = $segs[0]; Instance = $segs[1]; Db = $segs[2] }
+  }
+  return $null
+}
+
+# Compare an authenticated SEBENC02 context with what is actually in front of us; throw on any mismatch.
+# Called only after the MAC has verified, so the context can be believed. $Expected is the slot the file
+# sits in (Host/Instance/Db) or $null when it has none (a lone file) - the name and the sidecar are
+# checked either way.
+function Assert-SebEncContext {
+  param([string]$Source, [byte[]]$ContextBytes, [hashtable]$Expected)
+  $leaf = Split-Path -Leaf $Source
+  $ctx = $null
+  try { $ctx = ConvertFrom-SebEncContextLine -Line ([System.Text.Encoding]::ASCII.GetString($ContextBytes)) }
+  catch { throw ('{0} carries no readable backup context ({1}) and was not restored' -f $leaf, $_.Exception.Message) }
+  if ($null -ne $Expected) {
+    foreach ($k in @('Host', 'Instance', 'Db')) {
+      if ($Expected.ContainsKey($k) -and ([string]$ctx[$k]) -ine ([string]$Expected[$k])) {
+        throw ('{0} was taken from {1} {2} but sits in {3} {4} - it was moved or substituted, and was not restored' -f $leaf, $k, $ctx[$k], $k, $Expected[$k])
+      }
+    }
+  }
+  else {
+    Write-SebLog ('{0}: positional binding not verified (the file is not in the share layout); checking its name and sidecar only' -f $leaf) 'WARN'
+  }
+  $plain = $leaf
+  if ($plain -like '*.enc') { $plain = $plain.Substring(0, $plain.Length - 4) }
+  if ($plain -like '*.zip') { $plain = $plain.Substring(0, $plain.Length - 4) }
+  if ($plain -ine $ctx.PlainName) {
+    throw ('{0} was written as {1} but has been renamed - it was not restored' -f $leaf, $ctx.PlainName)
+  }
+  if ($ctx.Sidecar -ne '-') {
+    $meta = Get-SebSidecarName $Source
+    if (-not (Test-Path -LiteralPath $meta -PathType Leaf)) {
+      throw ('{0} is bound to a sidecar ({1}) that is missing - it was not restored' -f $leaf, (Split-Path -Leaf $meta))
+    }
+    $actual = Get-SebSha256Hex ([System.IO.File]::ReadAllBytes($meta))
+    if ($actual -cne ([string]$ctx.Sidecar).ToLowerInvariant()) {
+      throw ('{0}: its sidecar does not match the one it was written with - it was not restored' -f $leaf)
+    }
+  }
+}
+
 # The key id an encrypted file was written with, or '' for a file that is not one.
 function Get-SebEncryptedKeyId {
   param([string]$Path)
@@ -893,7 +957,7 @@ function Get-SebEncryptedKeyId {
 # Verify the whole file, THEN decrypt: a tampered or truncated backup is refused before a
 # byte of it reaches RESTORE. Keyring is { keyId = [byte[]] }.
 function Unprotect-SebFile {
-  param([string]$Source, [string]$Destination, [hashtable]$Keyring)
+  param([string]$Source, [string]$Destination, [hashtable]$Keyring, [hashtable]$Expected = $null, [switch]$SkipContextCheck)
   $keyId = Get-SebEncryptedKeyId -Path $Source
   if ($keyId -eq '') { throw ('{0} is not an encrypted backup (or is damaged beyond reading its header)' -f (Split-Path -Leaf $Source)) }
   if ($null -eq $Keyring -or -not $Keyring.ContainsKey($keyId)) {
@@ -907,11 +971,11 @@ function Unprotect-SebFile {
   try {
     $in = [System.IO.File]::OpenRead($Source)
     $bodyLength = $in.Length - 32
-    $expected = Get-SebStreamMac -Stream $in -Length $bodyLength -MacKey $macKey
+    $macCalc = Get-SebStreamMac -Stream $in -Length $bodyLength -MacKey $macKey
     $tag = New-Object byte[] 32
     [void]$in.Seek($bodyLength, [System.IO.SeekOrigin]::Begin)
     [void]$in.Read($tag, 0, 32)
-    if (-not (Test-SebFixedTimeEqual -Left $expected -Right $tag)) {
+    if (-not (Test-SebFixedTimeEqual -Left $macCalc -Right $tag)) {
       throw ('{0} failed its integrity check - it has been altered or damaged, and was not restored' -f (Split-Path -Leaf $Source))
     }
     # Only now, with the MAC verified, is the layout trusted: v1 ciphertext starts at 40; v2 has
@@ -927,6 +991,22 @@ function Unprotect-SebFile {
       [void]$in.Read($cl, 0, 2)
       $cipherStart = $script:SebEncHeaderLength + 2 + (([int]$cl[0] -shl 8) -bor [int]$cl[1])
       if ($cipherStart -gt $bodyLength) { throw ('{0} has a malformed context block' -f (Split-Path -Leaf $Source)) }
+      # The MAC has passed, so the context is authentic - and only now is it compared with where this
+      # file actually is. Every refusal here happens before the output file is opened.
+      if (-not $SkipContextCheck) {
+        $ctxReadLen = $cipherStart - $script:SebEncHeaderLength - 2
+        if ($ctxReadLen -gt 0) {
+          $ctxBytes = New-Object byte[] $ctxReadLen
+          [void]$in.Read($ctxBytes, 0, $ctxBytes.Length)   # the stream is already positioned just after ctxLen
+          Assert-SebEncContext -Source $Source -ContextBytes $ctxBytes -Expected $Expected
+        }
+        else {
+          # An empty context (ctxLen 0) is a v2 file written before context binding was wired in. There is
+          # nothing to check, and the length is MAC-covered so it cannot be forged down to zero. Restore it,
+          # but say the binding was not verified - the same footing as a lone file with no slot.
+          Write-SebLog ('{0}: no authenticated context to verify (written before context binding) - restored without a slot, name or sidecar check' -f (Split-Path -Leaf $Source)) 'WARN'
+        }
+      }
     }
     $iv = New-Object byte[] 16
     [void]$in.Seek(24, [System.IO.SeekOrigin]::Begin)
@@ -3182,7 +3262,7 @@ function Expand-SebFile {
 # The expanded file lands in StagingDir so it is readable by the SQL service account (the same
 # account RESTORE runs as) and is cleaned up by the caller after the restore.
 function Resolve-SebRestoreSource {
-  param([string]$File, [string]$StagingDir, [hashtable]$Keyring)
+  param([string]$File, [string]$StagingDir, [hashtable]$Keyring, [string]$SharePath = '')
   if ($File -notlike '*.zip' -and $File -notlike '*.enc') { return $File }
   if (-not (Test-Path -LiteralPath $StagingDir)) { [void](New-Item -ItemType Directory -Path $StagingDir -Force) }
   $current = $File
@@ -3196,7 +3276,9 @@ function Resolve-SebRestoreSource {
       catch { throw ('{0} is encrypted, and the keys are readable only by administrators - run this from an elevated console' -f (Split-Path -Leaf $File)) }
     }
     $decrypted = Join-Path $StagingDir ([System.IO.Path]::GetFileNameWithoutExtension($current))   # strips .enc
-    Unprotect-SebFile -Source $current -Destination $decrypted -Keyring $Keyring
+    # The slot comes from where the file sits under the share; a file outside the share layout has none.
+    $expected = Resolve-SebExpectedFromPath -Path $current -SharePath $SharePath
+    Unprotect-SebFile -Source $current -Destination $decrypted -Keyring $Keyring -Expected $expected
     $current = $decrypted
   }
   if ($current -like '*.zip') {
@@ -3215,7 +3297,7 @@ function Resolve-SebRestoreSource {
 # so every compressed set in the restore window read as "SQL cannot read this file".
 # The caller removes .TempDir (Remove-SebRestoreSource) when done.
 function Get-SebRestoreSource {
-  param($Connection, [string]$File)
+  param($Connection, [string]$File, [string]$SharePath = '')
   $dir = Join-Path $env:TEMP ('seb-restore-' + [Guid]::NewGuid().ToString('N'))
   if ($File -like '*.zip' -or $File -like '*.enc') {
     [void](New-Item -ItemType Directory -Path $dir -Force)
@@ -3225,7 +3307,7 @@ function Get-SebRestoreSource {
       catch { Write-SebLog ('could not grant the SQL service account read on the restore temp folder: {0}' -f $_.Exception.Message) 'WARN' }
     }
   }
-  try { $source = Resolve-SebRestoreSource -File $File -StagingDir $dir }
+  try { $source = Resolve-SebRestoreSource -File $File -StagingDir $dir -SharePath $SharePath }
   catch {
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
     throw
@@ -5416,7 +5498,7 @@ function Invoke-SebRestoreToPoint {
   $plan = Get-SebRestorePlan -Catalogue $cat -StopAt $StopAt
   if ($plan.Error) { throw ('cannot restore to that point in time: ' + $plan.Error) }
   [void](Invoke-SebRestoreSteps -Connection $Connection -Steps $plan.Steps -RestoreAs $RestoreAs -DataDir $DataDir -LogDir $LogDir `
-    -WorkDir $WorkDir -Replace $Replace -CloseConnections $CloseConnections)
+    -WorkDir $WorkDir -Replace $Replace -CloseConnections $CloseConnections -SharePath $Root)
 }
 
 # Impure. Run an ordered restore plan (Get-SebRestorePlan or Get-SebLatestRestorePlan) into
@@ -5424,7 +5506,7 @@ function Invoke-SebRestoreToPoint {
 # Returns the full step's file list (sizes included) for callers that need it afterwards.
 function Invoke-SebRestoreSteps {
   param($Connection, [object[]]$Steps, [string]$RestoreAs, [string]$DataDir, [string]$LogDir,
-        [string]$WorkDir = '', [bool]$Replace = $false, [bool]$CloseConnections = $false, [scriptblock]$BeforeRestore)
+        [string]$WorkDir = '', [bool]$Replace = $false, [bool]$CloseConnections = $false, [scriptblock]$BeforeRestore, [string]$SharePath = '')
   $decompRoot = $WorkDir
   if ([string]::IsNullOrWhiteSpace($decompRoot)) { $decompRoot = $env:TEMP }
   $decompDir = Join-Path $decompRoot ('seb-restore-' + [Guid]::NewGuid().ToString('N'))
@@ -5448,7 +5530,7 @@ function Invoke-SebRestoreSteps {
     }
 
     $fullStep = $plan.Steps | Where-Object { $_.Kind -eq 'full' } | Select-Object -First 1
-    $fullFile = Resolve-SebRestoreSource -File $fullStep.File -StagingDir $decompDir
+    $fullFile = Resolve-SebRestoreSource -File $fullStep.File -StagingDir $decompDir -SharePath $SharePath
     $fullInfo = Get-SebRestoreInspect -Connection $Connection -Path $fullFile
     if (-not $fullInfo.Readable -or @($fullInfo.Files).Count -eq 0) {
       throw ('cannot read the file list for {0}: {1}' -f $fullStep.File, $fullInfo.ReadReason)
@@ -5476,7 +5558,7 @@ function Invoke-SebRestoreSteps {
       $moves = @()
       if ($step.Kind -eq 'full') { $moves = @(Get-SebRestoreMoveClauses -Files $fullInfo.Files -TargetName $RestoreAs -DataDir $DataDir -LogDir $LogDir) }
       $stepSource = $step.File
-      if ($step.Kind -eq 'full') { $stepSource = $fullFile } else { $stepSource = Resolve-SebRestoreSource -File $step.File -StagingDir $decompDir }
+      if ($step.Kind -eq 'full') { $stepSource = $fullFile } else { $stepSource = Resolve-SebRestoreSource -File $step.File -StagingDir $decompDir -SharePath $SharePath }
       $sql = Get-SebRestoreStepSql -Step $step -RestoreAs $RestoreAs -Replace $Replace -MoveClauses $moves -SourceFile $stepSource
       Invoke-SebSqlNonQuery -Connection $Connection -Sql $sql
     }
@@ -5631,7 +5713,7 @@ function Invoke-SebRestoreTest {
         throw ('SEB_RESTORE_TEST_SPACE the restored copy needs about {0} MB and the staging drive has {1} MB free' -f [long]($need * 1.1 / 1MB), [long]($drive.AvailableFreeSpace / 1MB))
       }
     }
-    [void](Invoke-SebRestoreSteps -Connection $Connection -Steps $plan.Steps -RestoreAs $name -DataDir $workDir -LogDir $workDir -WorkDir $workDir -BeforeRestore $spaceCheck)
+    [void](Invoke-SebRestoreSteps -Connection $Connection -Steps $plan.Steps -RestoreAs $name -DataDir $workDir -LogDir $workDir -WorkDir $workDir -BeforeRestore $spaceCheck -SharePath ([string]$Config.SharePath))
 
     Write-SebStage -Database $name -Stage 'checkdb'
     Invoke-SebSqlNonQuery -Connection $Connection -Sql ('DBCC CHECKDB ({0}) WITH NO_INFOMSGS, ALL_ERRORMSGS' -f (Get-SebQuotedName $name))
@@ -6137,7 +6219,7 @@ try {
     $connection = New-SebSqlConnection -DataSource ([string]$config.DataSource) -WindowsAuth
     $prepared = $null
     try {
-      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreInspect
+      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreInspect -SharePath ([string]$config.SharePath)
       $inspect = Get-SebRestoreInspect -Connection $connection -Path $prepared.Source
       # Report the file the operator picked, not the temp copy it was read through.
       $inspect['Path'] = $RestoreInspect
@@ -6150,7 +6232,7 @@ try {
     $connection = New-SebSqlConnection -DataSource ([string]$config.DataSource) -WindowsAuth
     $prepared = $null
     try {
-      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreVerify
+      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreVerify -SharePath ([string]$config.SharePath)
       Write-SebStage -Database '' -Stage 'verifying backup media'
       Invoke-SebSqlNonQuery -Connection $connection -Sql ('RESTORE VERIFYONLY FROM DISK = {0} WITH CHECKSUM' -f (Get-SebSqlLiteral $prepared.Source))
       Write-Host (ConvertTo-Json @{ Ok = $true; Error = '' } -Compress)
@@ -6168,7 +6250,7 @@ try {
     # StagingPath, and a temp folder is not readable by that account by default).
     $prepared = $null
     try {
-      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreFrom
+      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreFrom -SharePath ([string]$config.SharePath)
       $restoreSource = $prepared.Source
       $info = Get-SebRestoreInspect -Connection $connection -Path $restoreSource
       if (-not $info.Readable) {

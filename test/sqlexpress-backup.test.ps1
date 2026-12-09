@@ -2236,7 +2236,7 @@ try {
   Assert ([System.Text.Encoding]::ASCII.GetString($v2, 42, $ctxB.Length) -ceq $ctxLine) 'the context follows ctxLen, in the clear'
   Assert ($v2.Length -eq ($data.Length + 42 + $ctxB.Length + 32 + (16 - $data.Length % 16))) 'v2 is header + ctxLen + ctx + padded ciphertext + tag'
   Assert ((Get-SebEncryptedKeyId "$plainF.v2") -eq (Get-SebKeyId $dek)) 'a v2 header names its key'
-  Unprotect-SebFile -Source "$plainF.v2" -Destination "$plainF.v2back" -Keyring $ring
+  Unprotect-SebFile -Source "$plainF.v2" -Destination "$plainF.v2back" -Keyring $ring -SkipContextCheck
   Assert ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$plainF.v2back").Hash) 'a multi-chunk v2 file decrypts to the identical bytes (hash match)'
   # the MAC covers magic | keyId | IV | ctxLen | ctx | ciphertext: an independent recomputation must equal the tag
   $mk = Get-SebSubKey -Master $dek -Label 'seb-file-mac-v1'
@@ -2275,11 +2275,11 @@ try {
     Protect-SebFile -Source $plainF -Destination "$encRoot\e2.enc" -Key $dek -Context $cc
     $e2 = [IO.File]::ReadAllBytes("$encRoot\e2.enc")
     Assert ([System.Text.Encoding]::ASCII.GetString($e2, 0, 8) -ceq 'SEBENC02' -and $e2[40] -eq 0 -and $e2[41] -eq 0) 'an empty or absent context is a zero-length SEBENC02 context'
-    Unprotect-SebFile -Source "$encRoot\e2.enc" -Destination "$encRoot\e2.out" -Keyring $ring
+    Unprotect-SebFile -Source "$encRoot\e2.enc" -Destination "$encRoot\e2.out" -Keyring $ring -SkipContextCheck
     Assert ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$encRoot\e2.out").Hash) 'an empty-context v2 file round-trips'
   }
   Protect-SebFile -Source "$encRoot\empty.bak" -Destination "$encRoot\e3.enc" -Key $dek -Context $ctxB
-  Unprotect-SebFile -Source "$encRoot\e3.enc" -Destination "$encRoot\e3.out" -Keyring $ring
+  Unprotect-SebFile -Source "$encRoot\e3.enc" -Destination "$encRoot\e3.out" -Keyring $ring -SkipContextCheck
   Assert ((Get-Item "$encRoot\e3.out").Length -eq 0) 'an empty plaintext with a context round-trips'
   # a context longer than 255 bytes exercises the big-endian HIGH byte of ctxLen at offset 40
   $longCtx = [System.Text.Encoding]::ASCII.GetBytes((Get-SebEncContextLine @{ Host = 'H'; Instance = 'I'; Db = 'APPDB'; PlainName = ('A' * 300 + '.bak'); SidecarHash = '-' }))
@@ -2287,7 +2287,7 @@ try {
   Protect-SebFile -Source $plainF -Destination "$encRoot\lc.enc" -Key $dek -Context $longCtx
   $lc = [IO.File]::ReadAllBytes("$encRoot\lc.enc")
   Assert (($lc[40] -ne 0) -and (((($lc[40] * 256) + $lc[41])) -eq $longCtx.Length)) 'ctxLen high byte carries the length past 255'
-  Unprotect-SebFile -Source "$encRoot\lc.enc" -Destination "$encRoot\lc.out" -Keyring $ring
+  Unprotect-SebFile -Source "$encRoot\lc.enc" -Destination "$encRoot\lc.out" -Keyring $ring -SkipContextCheck
   Assert ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$encRoot\lc.out").Hash) 'a v2 file with a >255-byte context round-trips'
   # v1 back-compat: build a SEBENC01 file by hand (the layout older versions wrote) and read it
   $v1Enc = Get-SebSubKey -Master $dek -Label 'seb-file-enc-v1'
@@ -2304,6 +2304,85 @@ try {
     $refused = $false; try { Unprotect-SebFile -Source "$encRoot\legacyt.enc" -Destination "$encRoot\legacyt.out" -Keyring $ring } catch { $refused = $true }
     Assert ($refused -and -not (Test-Path "$encRoot\legacyt.out")) "a tampered SEBENC01 file (byte $at) is still refused"
   }
+
+  # ---- ENC-1c. restore cross-check: the context must say where the file really is ----------
+  $share = Join-Path $encRoot 'share'
+  $slotDir = Join-Path $share 'H\I\APPDB\hourly'
+  [void](New-Item -ItemType Directory -Path $slotDir -Force)
+  $encPath = Join-Path $slotDir 'APPDB_20261029-120000.bak.enc'
+  $metaPath = Get-SebSidecarName $encPath
+  [IO.File]::WriteAllBytes($metaPath, [System.Text.Encoding]::ASCII.GetBytes('{"Hash":"abc"}'))
+  $metaHash = Get-SebSha256Hex ([IO.File]::ReadAllBytes($metaPath))
+  $ctxS = [System.Text.Encoding]::ASCII.GetBytes((Get-SebEncContextLine @{ Host = 'H'; Instance = 'I'; Db = 'APPDB'; PlainName = 'APPDB_20261029-120000.bak'; SidecarHash = $metaHash }))
+  Protect-SebFile -Source $plainF -Destination $encPath -Key $dek -Context $ctxS
+  $exp = @{ Host = 'H'; Instance = 'I'; Db = 'APPDB' }
+  Unprotect-SebFile -Source $encPath -Destination "$encRoot\ok.out" -Keyring $ring -Expected $exp
+  Assert ((Test-Path "$encRoot\ok.out") -and ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$encRoot\ok.out").Hash)) 'a v2 file whose context matches its slot restores'
+  foreach ($bad in @(@{ Host = 'H'; Instance = 'I'; Db = 'OTHERDB' }, @{ Host = 'H'; Instance = 'OTHERI'; Db = 'APPDB' }, @{ Host = 'OTHERH'; Instance = 'I'; Db = 'APPDB' })) {
+    $ref = $false; $m = ''
+    try { Unprotect-SebFile -Source $encPath -Destination "$encRoot\bad.out" -Keyring $ring -Expected $bad } catch { $ref = $true; $m = $_.Exception.Message }
+    Assert ($ref -and -not (Test-Path "$encRoot\bad.out")) "a relocated v2 file (wrong slot $($bad.Host)/$($bad.Instance)/$($bad.Db)) is refused and nothing is written ($m)"
+  }
+  # $Expected = $null: slot not checked, but name + sidecar still are
+  Unprotect-SebFile -Source $encPath -Destination "$encRoot\nullexp.out" -Keyring $ring
+  Assert (Test-Path "$encRoot\nullexp.out") 'with no expected slot a file whose name and sidecar match still restores'
+  # renamed file: the plain name in the context no longer matches
+  $renamed = Join-Path $slotDir 'APPDB_20261029-130000.bak.enc'
+  Copy-Item $encPath $renamed; Copy-Item $metaPath (Get-SebSidecarName $renamed)
+  $ref = $false; try { Unprotect-SebFile -Source $renamed -Destination "$encRoot\rn.out" -Keyring $ring -Expected $exp } catch { $ref = $true }
+  Assert ($ref -and -not (Test-Path "$encRoot\rn.out")) 'a renamed v2 file is refused (plain name mismatch)'
+  $ref = $false; try { Unprotect-SebFile -Source $renamed -Destination "$encRoot\rn2.out" -Keyring $ring } catch { $ref = $true }
+  Assert ($ref -and -not (Test-Path "$encRoot\rn2.out")) 'a renamed v2 file is refused even with no expected slot'
+  # a .zip.enc strips both suffixes
+  $zEnc = Join-Path $slotDir 'APPDB_20261029-120000.bak.zip.enc'
+  Protect-SebFile -Source $plainF -Destination $zEnc -Key $dek -Context $ctxS
+  [IO.File]::WriteAllBytes((Get-SebSidecarName $zEnc), [IO.File]::ReadAllBytes($metaPath))
+  Unprotect-SebFile -Source $zEnc -Destination "$encRoot\z.out" -Keyring $ring -Expected $exp
+  Assert (Test-Path "$encRoot\z.out") 'a .bak.zip.enc whose context names the .bak restores (.enc then .zip stripped)'
+  # sidecar substituted -> refuse
+  [IO.File]::WriteAllBytes($metaPath, [System.Text.Encoding]::ASCII.GetBytes('{"Hash":"EVIL"}'))
+  $ref = $false; try { Unprotect-SebFile -Source $encPath -Destination "$encRoot\sw.out" -Keyring $ring -Expected $exp } catch { $ref = $true }
+  Assert ($ref -and -not (Test-Path "$encRoot\sw.out")) 'a v2 file whose sidecar was substituted is refused'
+  # sidecar deleted -> refuse
+  Remove-Item $metaPath -Force
+  $ref = $false; try { Unprotect-SebFile -Source $encPath -Destination "$encRoot\ns.out" -Keyring $ring -Expected $exp } catch { $ref = $true }
+  Assert ($ref -and -not (Test-Path "$encRoot\ns.out")) 'a v2 file whose bound sidecar is missing is refused'
+  $ref = $false; try { Unprotect-SebFile -Source $encPath -Destination "$encRoot\ns2.out" -Keyring $ring } catch { $ref = $true }
+  Assert ($ref -and -not (Test-Path "$encRoot\ns2.out")) 'a missing bound sidecar is refused even with no expected slot'
+  # a v1 file ignores -Expected entirely
+  Unprotect-SebFile -Source "$encRoot\legacy.enc" -Destination "$encRoot\legacy2.out" -Keyring $ring -Expected @{ Host = 'Z'; Instance = 'Z'; Db = 'Z' }
+  Assert (Test-Path "$encRoot\legacy2.out") 'a v1 file ignores -Expected (it carries no context)'
+  # the slot discriminator
+  $slot = Resolve-SebExpectedFromPath -Path "$share\H\I\APPDB\hourly\APPDB_20261029-120000.bak.enc" -SharePath $share
+  Assert ($slot.Db -eq 'APPDB' -and $slot.Host -eq 'H' -and $slot.Instance -eq 'I') 'a file under the share layout resolves to its slot'
+  foreach ($k in @('hourly', 'daily', 'diff', 'log')) {
+    Assert ($null -ne (Resolve-SebExpectedFromPath -Path "$share\H\I\APPDB\$k\x.bak" -SharePath "$share\")) "kind $k is a valid slot (trailing slash on the share tolerated)"
+  }
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$encRoot\loose\x.bak.enc" -SharePath $share)) 'a file outside the share layout resolves to no slot (lone)'
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\H\I\APPDB\other\x.bak.enc" -SharePath $share)) 'an unknown KIND folder resolves to no slot'
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\deep\H\I\APPDB\hourly\x.bak.enc" -SharePath $share)) 'a deeper path is not mistaken for a slot (no parent-walk)'
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\H\I\hourly\x.bak.enc" -SharePath $share)) 'a path one level short is not a slot'
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\H\I\APPDB\hourly\..\..\x.bak" -SharePath $share)) 'a dot-dot path is not a slot'
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "${share}X\H\I\APPDB\hourly\x.bak" -SharePath $share)) 'a sibling folder sharing the share name prefix is not under the share'
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\H\I\APPDB\hourly\x.bak" -SharePath '')) 'no share path resolves to no slot'
+  # the REAL restore path: Resolve-SebRestoreSource derives the slot from the path and enforces it
+  [IO.File]::WriteAllBytes($metaPath, [System.Text.Encoding]::ASCII.GetBytes('{"Hash":"abc"}'))
+  $stage = Join-Path $encRoot 'stage'
+  $okSrc = Resolve-SebRestoreSource -File $encPath -StagingDir $stage -Keyring $ring -SharePath $share
+  Assert ((Test-Path $okSrc) -and ((Get-FileHash $plainF).Hash -eq (Get-FileHash $okSrc).Hash)) 'Resolve-SebRestoreSource restores a file that sits in its own slot'
+  $wrongDir = Join-Path $share 'H\I\OTHERDB\hourly'
+  [void](New-Item -ItemType Directory -Path $wrongDir -Force)
+  $moved = Join-Path $wrongDir 'APPDB_20261029-120000.bak.enc'
+  Copy-Item $encPath $moved; Copy-Item $metaPath (Get-SebSidecarName $moved)
+  $stage2 = Join-Path $encRoot 'stage2'
+  $ref = $false; try { [void](Resolve-SebRestoreSource -File $moved -StagingDir $stage2 -Keyring $ring -SharePath $share) } catch { $ref = $true }
+  Assert ($ref -and -not (Test-Path (Join-Path $stage2 'APPDB_20261029-120000.bak'))) 'Resolve-SebRestoreSource refuses a v2 file moved into another database slot, and writes nothing'
+  # an empty-context v2 file (written before context binding was wired in) restores through the ENFORCING
+  # path - no -SkipContextCheck - because ctxLen 0 is MAC-covered and there is nothing to verify. It must
+  # not be refused: every production backup is empty-context until the encrypt side binds it.
+  Protect-SebFile -Source $plainF -Destination "$encRoot\noctx.enc" -Key $dek
+  Unprotect-SebFile -Source "$encRoot\noctx.enc" -Destination "$encRoot\noctx.out" -Keyring $ring
+  Assert ((Test-Path "$encRoot\noctx.out") -and ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$encRoot\noctx.out").Hash)) 'an empty-context v2 file restores through the enforcing path (interim pre-binding state), not refused'
 
   # ---- ENC-2. escrow and recovery key -------------------------------------------------
   $rk = New-SebRandomBytes 32
