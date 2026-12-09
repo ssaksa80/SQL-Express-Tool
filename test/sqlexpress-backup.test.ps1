@@ -3017,14 +3017,14 @@ $t7Saved = $script:SebConfigDir
 try {
   $script:SebConfigDir = $t7Dir
   $pub = Get-SebPublicPath
-  (@{ DataSource = 'fake-inst'; SharePath = 'C:ake\share'; EncryptBackups = $true; ActiveKeyId = 'abcd0000abcd0000' } | ConvertTo-Json) | Set-Content -LiteralPath $pub -Encoding ASCII
+  (@{ DataSource = 'fake-inst'; SharePath = 'C:\fake\share'; EncryptBackups = $true; ActiveKeyId = 'abcd0000abcd0000' } | ConvertTo-Json) | Set-Content -LiteralPath $pub -Encoding ASCII
   $cfgP = Get-SebConfigPath
   if (Test-Path -LiteralPath $cfgP) { Remove-Item -LiteralPath $cfgP -Force }
   $ctx7 = Read-SebRestoreContext
   Assert ($ctx7.ActiveKeyId -eq 'abcd0000abcd0000') 'the restore context surfaces ActiveKeyId from public.json (unelevated)'
   Assert ($ctx7.EncryptBackups -eq $true) 'the restore context surfaces EncryptBackups from public.json'
   Assert (Test-SebEncryptionEstablished $ctx7) 'that context reads as established'
-  (@{ DataSource = 'fake-inst'; SharePath = 'C:ake\share'; EncryptBackups = $false } | ConvertTo-Json) | Set-Content -LiteralPath $pub -Encoding ASCII
+  (@{ DataSource = 'fake-inst'; SharePath = 'C:\fake\share'; EncryptBackups = $false } | ConvertTo-Json) | Set-Content -LiteralPath $pub -Encoding ASCII
   $ctx8 = Read-SebRestoreContext
   Assert ($ctx8.EncryptBackups -eq $false -and $ctx8.ActiveKeyId -eq '') 'absent key / false flag default to off and empty'
   Assert (-not (Test-SebEncryptionEstablished $ctx8)) 'a never-encrypted instance reads as not established'
