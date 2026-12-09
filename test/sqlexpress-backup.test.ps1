@@ -2017,6 +2017,30 @@ try {
   Assert (@(Get-SebOffsitePending -Candidates $cands -Objects $objs).Count -eq ($cands.Count - 1)) 'what is recorded at the same size is not sent again'
 }
 finally { Remove-Item -LiteralPath $cd -Recurse -Force -ErrorAction SilentlyContinue }
+
+# ---- OFF-1b. defense in depth: encryption on keeps plaintext backups out of the immutable bucket -
+# The primary guard holds plaintext off the share. This is the second layer: if a non-.enc backup
+# is on the share anyway while encryption is on (e.g. a legacy plain backup from before encryption
+# was turned on), it must NOT be uploaded to the Object-Lock bucket, where it would be readable and
+# undeletable for the lock period. The .enc backups, their sidecars and the key escrow still go.
+$cde = Join-Path $env:TEMP ('seb-offenc-' + [Guid]::NewGuid().ToString('N'))
+try {
+  $encHostDir = Join-Path $cde 'HOST\INST'
+  foreach ($rel in @('db\hourly\db_20260925-010000.bak.enc', 'db\hourly\db_20260925-010000.bak.enc.meta.json',
+                     'db\log\db_20260925-011500.trn', 'db\log\db_20260925-012000.trn.zip',
+                     'encryption-key-0123456789abcdef.json')) {
+    $f = Join-Path $encHostDir $rel; [void](New-Item -ItemType Directory -Path (Split-Path -Parent $f) -Force); Set-Content -LiteralPath $f -Value 'x'
+  }
+  $ekeys = @(Get-SebOffsiteCandidates -ShareHostDir $encHostDir -Prefix 'pre' -HostLabel 'HOST' -InstanceLabel 'INST' -Encrypt $true | ForEach-Object { $_.Key })
+  Assert (-not ($ekeys -like '*db_20260925-011500.trn')) 'encryption on: a plaintext .trn never becomes an offsite candidate'
+  Assert (-not ($ekeys -like '*db_20260925-012000.trn.zip')) 'encryption on: a compressed-but-unencrypted .trn.zip is excluded too'
+  Assert (($ekeys -contains 'pre/HOST/INST/db/hourly/db_20260925-010000.bak.enc') -and ($ekeys -contains 'pre/HOST/INST/db/hourly/db_20260925-010000.bak.enc.meta.json')) 'the encrypted backup and its sidecar still go offsite'
+  Assert ($ekeys -contains 'pre/HOST/INST/encryption-key-0123456789abcdef.json') 'the key escrow still goes offsite - a rebuilt server needs it'
+  # Encryption off (the default) is unchanged: the plain .trn is still a candidate.
+  $okeys = @(Get-SebOffsiteCandidates -ShareHostDir $encHostDir -Prefix 'pre' -HostLabel 'HOST' -InstanceLabel 'INST' | ForEach-Object { $_.Key })
+  Assert ($okeys -like '*db_20260925-011500.trn') 'encryption off: a plain .trn is still an offsite candidate (unchanged behaviour)'
+}
+finally { Remove-Item -LiteralPath $cde -Recurse -Force -ErrorAction SilentlyContinue }
 $now = [datetime]::SpecifyKind([datetime]'2026-09-26 12:00', 'Utc')
 $c = @(Get-SebOffsiteConditions -Result ([pscustomobject]@{ Uploaded = 0; Failed = 0; Unlocked = 0; Backlog = 3; OldestPendingUtc = $now.AddHours(-24).ToString('o'); Error = '' }) -BacklogHours 24 -NowUtc $now)
 Assert ($c.Count -eq 1 -and $c[0].Key -eq 'offsite-backlog' -and $c[0].Severity -eq 'critical') 'a day-old backlog is critical'

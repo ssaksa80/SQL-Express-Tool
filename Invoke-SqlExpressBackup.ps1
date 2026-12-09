@@ -1571,12 +1571,19 @@ function Write-SebOffsiteState {
 # backups, their sidecars, the key escrows - as { Path; Key; Size; Written }, oldest first so
 # a chain arrives in order. Key = <prefix>/<HOST>/<INSTANCE>/<relative path with '/'>.
 function Get-SebOffsiteCandidates {
-  param([string]$ShareHostDir, [string]$Prefix, [string]$HostLabel, [string]$InstanceLabel)
+  param([string]$ShareHostDir, [string]$Prefix, [string]$HostLabel, [string]$InstanceLabel, [bool]$Encrypt = $false)
   if (-not (Test-Path -LiteralPath $ShareHostDir)) { return @() }
   $rootLen = $ShareHostDir.TrimEnd('\').Length + 1
   $files = @(Get-ChildItem -LiteralPath $ShareHostDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
       $_.Name -match '\.(bak|dif|trn)(\.zip)?(\.enc)?(\.meta\.json)?$' -or $_.Name -match '^encryption-key-[0-9a-f]{16}\.json$'
     })
+  if ($Encrypt) {
+    # Defense in depth: encryption on means no plaintext backup may go to the immutable offsite
+    # bucket, where it would be readable and undeletable for the lock period. The primary guard
+    # keeps plaintext off the share; this drops any that slipped through (e.g. a legacy plain
+    # backup predating encryption). Keeps .enc backups, their sidecars and the key escrow json.
+    $files = @($files | Where-Object { ($_.Name -notmatch '\.(bak|dif|trn)(\.zip)?(\.meta\.json)?$') -or ($_.Name -match '\.enc') })
+  }
   $out = foreach ($f in $files) {
     $rel = $f.FullName.Substring($rootLen).Replace('\', '/')
     $key = (@($Prefix, (Get-SebSafeName $HostLabel), (Get-SebSafeName $InstanceLabel), $rel) | Where-Object { $_ -ne '' }) -join '/'
@@ -1628,7 +1635,8 @@ function Invoke-SebOffsiteSync {
     $secrets = Read-SebOffsiteSecrets
     if (-not $secrets.ContainsKey('AccessKeyId') -or -not $secrets.ContainsKey('SecretAccessKey')) { throw 'the offsite credentials are not stored - run -ConfigureOffsite' }
     $shareDir = Join-Path (Join-Path ([string]$Config.SharePath) (Get-SebSafeName $env:COMPUTERNAME)) (Get-SebSafeName ([string]$Config.InstanceName))
-    $cands = @(Get-SebOffsiteCandidates -ShareHostDir $shareDir -Prefix $os.Prefix -HostLabel $env:COMPUTERNAME -InstanceLabel ([string]$Config.InstanceName))
+    $encrypt = ($Config.PSObject.Properties['EncryptBackups'] -and [bool]$Config.EncryptBackups)
+    $cands = @(Get-SebOffsiteCandidates -ShareHostDir $shareDir -Prefix $os.Prefix -HostLabel $env:COMPUTERNAME -InstanceLabel ([string]$Config.InstanceName) -Encrypt $encrypt)
     foreach ($c in @(Get-SebOffsitePending -Candidates $cands -Objects $state.Objects)) {
       if (-not (Test-Path -LiteralPath $c.Path)) { continue }   # pruned by retention since the listing
       $until = (Get-Date).ToUniversalTime().AddDays($os.LockDays)
