@@ -689,6 +689,20 @@ function Unprotect-SebString {
   finally { [System.Array]::Clear($bytes, 0, $bytes.Length) }
 }
 
+function ConvertFrom-SebSecureToPlain {
+  # SecureString -> plain text for the encryption CLI. The unmanaged BSTR that holds the secret is
+  # always zeroed and freed. The managed string it returns is not scrubbable (inherent to in-box PBKDF2).
+  param([Parameter(Mandatory = $true)][System.Security.SecureString]$Secret)
+  $bstr = [IntPtr]::Zero
+  try {
+    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secret)
+    return [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+  }
+  finally {
+    if ($bstr -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+  }
+}
+
 function Protect-SebSecureString {
   param(
     [Parameter(Mandatory = $true)][System.Security.SecureString]$Secret,
@@ -6596,8 +6610,8 @@ try {
       Write-Host 'server can read these backups. Without either, nobody can. It is not stored anywhere.'
       $p1 = Read-Host -AsSecureString 'Passphrase'
       $p2 = Read-Host -AsSecureString 'Passphrase again'
-      $passphrase = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($p1))
-      $again = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($p2))
+      $passphrase = ConvertFrom-SebSecureToPlain -Secret $p1
+      $again = ConvertFrom-SebSecureToPlain -Secret $p2
       if ($passphrase -cne $again) { throw 'the two passphrases differ - nothing was changed' }
     }
     Test-SebPassphrase $passphrase -HostName $env:COMPUTERNAME -InstanceLabel ([string]$config.InstanceName)
@@ -6648,7 +6662,7 @@ try {
     }
     else {
       $s = Read-Host -AsSecureString 'Passphrase or recovery key'
-      $typed = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))
+      $typed = ConvertFrom-SebSecureToPlain -Secret $s
       # A recovery key has a shape a passphrase almost never has; anything else is a passphrase.
       if (($typed -replace '[\s-]', '') -match '^[0-9A-Fa-f]{64}$') { $recoveryText = $typed } else { $passphrase = $typed }
     }

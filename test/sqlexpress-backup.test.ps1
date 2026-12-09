@@ -216,6 +216,13 @@ $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($reopened)
 try { $roundTripped = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
 finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
 Assert ($roundTripped -eq 'hunter2!') 'a SecureString seals and reopens without ever becoming a managed string in the script'
+
+# ConvertFrom-SebSecureToPlain: the encryption CLI's SecureString -> text step (frees its BSTR).
+$plainSecure = New-Object System.Security.SecureString
+foreach ($ch in 'Hunter2-passphrase!'.ToCharArray()) { $plainSecure.AppendChar($ch) }
+$plainSecure.MakeReadOnly()
+Assert ((ConvertFrom-SebSecureToPlain $plainSecure) -eq 'Hunter2-passphrase!') 'the SecureString helper round-trips the exact text'
+Assert ((ConvertFrom-SebSecureToPlain (New-Object System.Security.SecureString)) -eq '') 'the SecureString helper returns an empty string for an empty secret'
 Assert ($reopened.IsReadOnly()) 'the reopened SecureString is read-only, as SqlCredential requires'
 
 # ---- 7. redaction is an allow-list ------------------------------------------------
