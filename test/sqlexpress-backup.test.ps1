@@ -2235,12 +2235,12 @@ try {
       Assert ($m -like "*$k*pipe or a line break*") "a $k containing a separator or line break is refused"
     }
   }
-  $ctxB = [System.Text.Encoding]::ASCII.GetBytes($ctxLine)
+  $ctxB = [System.Text.Encoding]::UTF8.GetBytes($ctxLine)
   Protect-SebFile -Source $plainF -Destination "$plainF.v2" -Key $dek -Context $ctxB
   $v2 = [IO.File]::ReadAllBytes("$plainF.v2")
   Assert ([System.Text.Encoding]::ASCII.GetString($v2, 0, 8) -ceq 'SEBENC02') 'a file written with a context is SEBENC02'
   Assert ((($v2[40] * 256) + $v2[41]) -eq $ctxB.Length) 'ctxLen is a big-endian uint16 at offset 40'
-  Assert ([System.Text.Encoding]::ASCII.GetString($v2, 42, $ctxB.Length) -ceq $ctxLine) 'the context follows ctxLen, in the clear'
+  Assert ([System.Text.Encoding]::UTF8.GetString($v2, 42, $ctxB.Length) -ceq $ctxLine) 'the context follows ctxLen, in the clear'
   Assert ($v2.Length -eq ($data.Length + 42 + $ctxB.Length + 32 + (16 - $data.Length % 16))) 'v2 is header + ctxLen + ctx + padded ciphertext + tag'
   Assert ((Get-SebEncryptedKeyId "$plainF.v2") -eq (Get-SebKeyId $dek)) 'a v2 header names its key'
   Unprotect-SebFile -Source "$plainF.v2" -Destination "$plainF.v2back" -Keyring $ring -SkipContextCheck
@@ -2264,7 +2264,7 @@ try {
   $m = ''; try { Unprotect-SebFile -Source "$encRoot\v2t.enc" -Destination "$encRoot\v2t.out" -Keyring $ring } catch { $m = $_.Exception.Message }
   Assert ($m -like '*integrity check*') 'a changed ctxLen is caught by the integrity check, not by a decrypt error'
   # a context swapped for another well-formed one (same length) is the relocation attack: refused
-  $other = [System.Text.Encoding]::ASCII.GetBytes((Get-SebEncContextLine @{ Host = 'X'; Instance = 'I'; Db = 'APPDB'; PlainName = 'APPDB_20261029-120000.bak'; SidecarHash = '-' }))
+  $other = [System.Text.Encoding]::UTF8.GetBytes((Get-SebEncContextLine @{ Host = 'X'; Instance = 'I'; Db = 'APPDB'; PlainName = 'APPDB_20261029-120000.bak'; SidecarHash = '-' }))
   $t = [byte[]]$v2.Clone(); [Array]::Copy($other, 0, $t, 42, $other.Length); [IO.File]::WriteAllBytes("$encRoot\v2t.enc", $t)
   $m = ''; try { Unprotect-SebFile -Source "$encRoot\v2t.enc" -Destination "$encRoot\v2t.out" -Keyring $ring } catch { $m = $_.Exception.Message }
   Assert ($m -like '*integrity check*') 'swapping in another valid context block is refused'
@@ -2289,7 +2289,7 @@ try {
   Unprotect-SebFile -Source "$encRoot\e3.enc" -Destination "$encRoot\e3.out" -Keyring $ring -SkipContextCheck
   Assert ((Get-Item "$encRoot\e3.out").Length -eq 0) 'an empty plaintext with a context round-trips'
   # a context longer than 255 bytes exercises the big-endian HIGH byte of ctxLen at offset 40
-  $longCtx = [System.Text.Encoding]::ASCII.GetBytes((Get-SebEncContextLine @{ Host = 'H'; Instance = 'I'; Db = 'APPDB'; PlainName = ('A' * 300 + '.bak'); SidecarHash = '-' }))
+  $longCtx = [System.Text.Encoding]::UTF8.GetBytes((Get-SebEncContextLine @{ Host = 'H'; Instance = 'I'; Db = 'APPDB'; PlainName = ('A' * 300 + '.bak'); SidecarHash = '-' }))
   Assert ($longCtx.Length -gt 255) 'the long context really exceeds one length byte'
   Protect-SebFile -Source $plainF -Destination "$encRoot\lc.enc" -Key $dek -Context $longCtx
   $lc = [IO.File]::ReadAllBytes("$encRoot\lc.enc")
@@ -2320,7 +2320,7 @@ try {
   $metaPath = Get-SebSidecarName $encPath
   [IO.File]::WriteAllBytes($metaPath, [System.Text.Encoding]::ASCII.GetBytes('{"Hash":"abc"}'))
   $metaHash = Get-SebSha256Hex ([IO.File]::ReadAllBytes($metaPath))
-  $ctxS = [System.Text.Encoding]::ASCII.GetBytes((Get-SebEncContextLine @{ Host = 'H'; Instance = 'I'; Db = 'APPDB'; PlainName = 'APPDB_20261029-120000.bak'; SidecarHash = $metaHash }))
+  $ctxS = [System.Text.Encoding]::UTF8.GetBytes((Get-SebEncContextLine @{ Host = 'H'; Instance = 'I'; Db = 'APPDB'; PlainName = 'APPDB_20261029-120000.bak'; SidecarHash = $metaHash }))
   Protect-SebFile -Source $plainF -Destination $encPath -Key $dek -Context $ctxS
   $exp = @{ Host = 'H'; Instance = 'I'; Db = 'APPDB' }
   Unprotect-SebFile -Source $encPath -Destination "$encRoot\ok.out" -Keyring $ring -Expected $exp
@@ -2772,13 +2772,55 @@ try {
     $rawEnc = [IO.File]::ReadAllBytes($bEnc)
     $ctxLen = ([int]$rawEnc[40] * 256) + [int]$rawEnc[41]
     Assert ($ctxLen -gt 0) '  and the context is not empty'
-    $ctxText = [System.Text.Encoding]::ASCII.GetString($rawEnc, 42, $ctxLen)
+    $ctxText = [System.Text.Encoding]::UTF8.GetString($rawEnc, 42, $ctxLen)
     Assert ($ctxText -ceq ('seb-ctx-v1|H|I|APPDB|' + $bPlainName + '|' + (Get-SebSha256Hex $sideBytes))) '  and binds host, instance, db, plain name and the hash of the exact sidecar bytes on disk'
     [IO.File]::WriteAllBytes($bMeta, [byte[]]($sideBytes + [byte[]]@(32)))
     $subst = $false; try { [void](Resolve-SebRestoreSource -File $bEnc -StagingDir (Join-Path $bind 'rs2') -Keyring $ring -SharePath $bShare) } catch { $subst = $true }
     Assert $subst '  and a substituted sidecar is refused'
     Remove-Item -LiteralPath $bind -Recurse -Force
   }
+
+  # ---- ENC-3c. (whole-branch review C1) a non-ASCII database name round-trips end to end ----
+  $uDb = 'Caf' + [string][char]0x00E9
+  $uHost = 'H' + [string][char]0x0645
+  $uShare = Join-Path $encRoot ('uni-' + [Guid]::NewGuid().ToString('N'))
+  $uStage = Join-Path $uShare '_stage'; [void](New-Item -ItemType Directory -Path $uStage -Force)
+  $uPlainName = $uDb + '_20261029-120000.bak'
+  $usp = Join-Path $uStage $uPlainName; Copy-Item $plainF $usp
+  $uset = @(Get-SebPublishSet -Connection $null -StagedPlain $usp -PlainName $uPlainName -Kind 'full' -Compress $false -Encrypt $true -EncryptKey $dek -HeaderReader $reader -HostName $uHost -InstanceLabel 'I' -Database $uDb -PlainBackupName $uPlainName)
+  $uDir = Join-Path $uShare ((Get-SebSafeName $uHost) + '\I\' + (Get-SebSafeName $uDb) + '\hourly'); [void](New-Item -ItemType Directory -Path $uDir -Force)
+  foreach ($a in $uset) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $uDir $a.Name) }
+  $uEnc = Join-Path $uDir $uset[0].Name
+  $uRaw = [IO.File]::ReadAllBytes($uEnc)
+  $uCtx = [System.Text.Encoding]::UTF8.GetString($uRaw, 42, (([int]$uRaw[40] * 256) + [int]$uRaw[41]))
+  Assert ($uCtx.Contains($uDb) -and $uCtx.Contains($uHost)) 'the bound context carries the non-ASCII names intact (UTF-8, not ASCII question marks)'
+  $uBack = Resolve-SebRestoreSource -File $uEnc -StagingDir (Join-Path $uShare 'rs') -Keyring $ring -SharePath $uShare -Established $true
+  Assert ((Get-FileHash -LiteralPath $uBack).Hash -eq (Get-FileHash $plainF).Hash) 'an encrypted backup of a non-ASCII-named database restores to the identical bytes through its real slot'
+  $uMsg = ''; try { Unprotect-SebFile -Source $uEnc -Destination (Join-Path $uShare 'o2.bin') -Keyring $ring -Expected @{ Host = (Get-SebSafeName $uHost); Instance = 'I'; Db = 'Cafe' } } catch { $uMsg = $_.Exception.Message }
+  Assert ($uMsg -like '*moved or substituted*') 'and a plain-ASCII look-alike database slot is still refused'
+
+  # ---- ENC-3d. (whole-branch review I1) under the share but outside the 5-segment slot is refused ----
+  $iShare = Join-Path $encRoot ('i1-' + [Guid]::NewGuid().ToString('N'))
+  $iStage = Join-Path $iShare '_stage'; [void](New-Item -ItemType Directory -Path $iStage -Force)
+  $iName = 'APPDB_20261029-120000.bak'
+  $isp = Join-Path $iStage $iName; Copy-Item $plainF $isp
+  $iset = @(Get-SebPublishSet -Connection $null -StagedPlain $isp -PlainName $iName -Kind 'full' -Compress $false -Encrypt $true -EncryptKey $dek -HeaderReader $reader -HostName 'H' -InstanceLabel 'I' -Database 'APPDB' -PlainBackupName $iName)
+  $iGood = Join-Path $iShare 'H\I\APPDB\hourly'; [void](New-Item -ItemType Directory -Path $iGood -Force)
+  foreach ($a in $iset) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $iGood $a.Name) }
+  $iOk = Resolve-SebRestoreSource -File (Join-Path $iGood $iset[0].Name) -StagingDir (Join-Path $iShare 'rs-ok') -Keyring $ring -SharePath $iShare -Established $true
+  Assert ((Get-FileHash -LiteralPath $iOk).Hash -eq (Get-FileHash $plainF).Hash) 'a valid 5-segment slot still restores when established'
+  foreach ($bad in @('B\I\x', 'B\I\APPDB\hourly\extra', 'B\I\APPDB\other')) {
+    $badDir = Join-Path $iShare $bad; [void](New-Item -ItemType Directory -Path $badDir -Force)
+    foreach ($a in $iset) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $badDir $a.Name) }
+    $badStage = Join-Path $iShare ('rs-' + [Guid]::NewGuid().ToString('N'))
+    $badMsg = ''; try { [void](Resolve-SebRestoreSource -File (Join-Path $badDir $iset[0].Name) -StagingDir $badStage -Keyring $ring -SharePath $iShare -Established $true) } catch { $badMsg = $_.Exception.Message }
+    Assert ($badMsg -like '*under the backup share but not in a recognized*slot*') "a bound file at '$bad' (under the share, outside the slot layout) is refused when established"
+    Assert (-not (Test-Path -LiteralPath (Join-Path $badStage $iName))) '  and nothing was staged'
+  }
+  $lone = Join-Path $encRoot ('lone-' + [Guid]::NewGuid().ToString('N')); [void](New-Item -ItemType Directory -Path $lone -Force)
+  foreach ($a in $iset) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $lone $a.Name) }
+  $loneOut = Resolve-SebRestoreSource -File (Join-Path $lone $iset[0].Name) -StagingDir (Join-Path $lone 'rs') -Keyring $ring -SharePath $iShare -Established $true
+  Assert ((Get-FileHash -LiteralPath $loneOut).Hash -eq (Get-FileHash $plainF).Hash) 'a genuinely lone file outside the share still restores (name + sidecar only)'
 
   # ---- ENC-4. names with .enc are backups everywhere ----------------------------------
   Assert ((Get-SebStampFromName -Name 'db_20260925-013000.trn.zip.enc' -Fallback ([datetime]'2000-01-01')) -eq [datetime]'2026-09-25 01:30:00') 'the stamp is read through .zip.enc'

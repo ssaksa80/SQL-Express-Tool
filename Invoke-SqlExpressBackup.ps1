@@ -888,6 +888,29 @@ function Protect-SebFile {
   }
 }
 
+# The effective share roots: the share as given, plus its local folder when it is a UNC to this host.
+function Get-SebShareRoots {
+  param([string]$SharePath)
+  if ([string]::IsNullOrWhiteSpace($SharePath)) { return @() }
+  $bs = [string][char]92
+  $roots = @($SharePath.Replace('/', $bs).TrimEnd([char]92))
+  $local = [string](Resolve-SebLocalShare -Root $roots[0])   # a UNC to this host may be listed by its folder
+  if ($local -ne '' -and $local -ne $roots[0]) { $roots += $local.TrimEnd([char]92) }
+  return @($roots | Where-Object { $_ -ne '' })
+}
+
+# True when the path lies under the effective share root (whether or not it is in a valid slot).
+function Test-SebPathUnderShare {
+  param([string]$Path, [string]$SharePath)
+  if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+  $bs = [string][char]92
+  $p = $Path.Replace('/', $bs)
+  foreach ($root in @(Get-SebShareRoots -SharePath $SharePath)) {
+    if ($p.StartsWith($root + $bs, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+  }
+  return $false
+}
+
 # The slot a backup file sits in, read from its PATH: only a file at exactly
 # <SharePath>\<host>\<instance>\<database>\<hourly|daily|diff|log>\<file> has one. Anchored under the
 # given share and a valid KIND folder - never a walk up from the file, which a deep or spoofed path could
@@ -897,11 +920,7 @@ function Resolve-SebExpectedFromPath {
   if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($SharePath)) { return $null }
   $bs = [string][char]92
   $p = $Path.Replace('/', $bs)
-  $roots = @($SharePath.Replace('/', $bs).TrimEnd([char]92))
-  $local = [string](Resolve-SebLocalShare -Root $roots[0])   # a UNC to this host may be listed by its folder
-  if ($local -ne '' -and $local -ne $roots[0]) { $roots += $local.TrimEnd([char]92) }
-  foreach ($root in $roots) {
-    if ($root -eq '') { continue }
+  foreach ($root in @(Get-SebShareRoots -SharePath $SharePath)) {
     if (-not $p.StartsWith($root + $bs, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
     $segs = @($p.Substring($root.Length + 1).Split([char]92))
     if ($segs.Count -ne 5) { continue }
@@ -922,7 +941,7 @@ function Assert-SebEncContext {
   param([string]$Source, [byte[]]$ContextBytes, [hashtable]$Expected)
   $leaf = Split-Path -Leaf $Source
   $ctx = $null
-  try { $ctx = ConvertFrom-SebEncContextLine -Line ([System.Text.Encoding]::ASCII.GetString($ContextBytes)) }
+  try { $ctx = ConvertFrom-SebEncContextLine -Line ([System.Text.Encoding]::UTF8.GetString($ContextBytes)) }
   catch { throw ('{0} carries no readable backup context ({1}) and was not restored' -f $leaf, $_.Exception.Message) }
   if ($null -ne $Expected) {
     foreach ($k in @('Host', 'Instance', 'Db')) {
@@ -3352,6 +3371,11 @@ function Resolve-SebRestoreSource {
     $decrypted = Join-Path $StagingDir ([System.IO.Path]::GetFileNameWithoutExtension($current))   # strips .enc
     # The slot comes from where the file sits under the share; a file outside the share layout has none.
     $expected = Resolve-SebExpectedFromPath -Path $current -SharePath $SharePath
+    # Three cases: a valid slot (checked), under the share but in no valid slot (refused once established -
+    # it was moved), wholly outside the share (a lone file: name + sidecar only).
+    if ($Established -and $null -eq $expected -and (Test-SebPathUnderShare -Path $current -SharePath $SharePath)) {
+      throw ('{0} is under the backup share but not in a recognized <host>\<instance>\<database>\<kind> slot - it was moved, and was not restored' -f (Split-Path -Leaf $current))
+    }
     Unprotect-SebFile -Source $current -Destination $decrypted -Keyring $Keyring -Expected $expected
     $current = $decrypted
   }
@@ -3566,7 +3590,18 @@ function Get-SebPublishSet {
       Host = (Get-SebSafeName $HostName); Instance = (Get-SebSafeName $InstanceLabel); Db = (Get-SebSafeName $Database)
       PlainName = $PlainBackupName; SidecarHash = (Get-SebSha256Hex $sidecarBytes)
     }
-    Protect-SebFile -Source $src -Destination $stagedEnc -Key $EncryptKey -Context ([System.Text.Encoding]::ASCII.GetBytes($ctxLine))
+    $ctxBytes = [System.Text.Encoding]::UTF8.GetBytes($ctxLine)
+    # Guard: a context that does not survive the byte round trip would make this backup unrestorable.
+    $ctxBack = [System.Text.Encoding]::UTF8.GetString($ctxBytes)
+    if ($ctxBack -cne $ctxLine) {
+      $badField = 'context'
+      foreach ($fk in @(@('Host', $HostName), @('Instance', $InstanceLabel), @('Database', $Database), @('PlainName', $PlainBackupName))) {
+        $fv = [string]$fk[1]
+        if ([System.Text.Encoding]::UTF8.GetString([System.Text.Encoding]::UTF8.GetBytes($fv)) -cne $fv) { $badField = $fk[0]; break }
+      }
+      throw ('the encryption context field {0} does not survive UTF-8 encoding - the backup would not be restorable' -f $badField)
+    }
+    Protect-SebFile -Source $src -Destination $stagedEnc -Key $EncryptKey -Context $ctxBytes
     if ($Compress) { Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue }
     $src = $stagedEnc
     $name = $name + '.enc'
