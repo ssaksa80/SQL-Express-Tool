@@ -6569,7 +6569,7 @@ try {
     elseif (-not $secrets.ContainsKey('SecretAccessKey')) {
       $secrets['AccessKeyId'] = Read-Host 'Access key id (a key that can put objects and set retention - no delete)'
       $s = Read-Host -AsSecureString 'Secret access key'
-      $secrets['SecretAccessKey'] = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))
+      $secrets['SecretAccessKey'] = ConvertFrom-SebSecureToPlain -Secret $s
     }
     if ([string]$secrets['AccessKeyId'] -eq '' -or [string]$secrets['SecretAccessKey'] -eq '') { throw 'the access key id and secret access key are both needed' }
     # Prove it before switching it on: a small object, locked for a day, read back locked. A
@@ -6809,7 +6809,7 @@ try {
     if ($AlertPromptSecrets) {
       foreach ($k in @('SmtpPassword', 'WebhookUrl', 'HeartbeatUrl')) {
         $secure = Read-Host -AsSecureString ('{0} (blank = keep, a single - = remove)' -f $k)
-        $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+        $plain = ConvertFrom-SebSecureToPlain -Secret $secure
         if ($plain -eq '-') { $incoming[$k] = '' } elseif ($plain -ne '') { $incoming[$k] = $plain }
       }
     }
