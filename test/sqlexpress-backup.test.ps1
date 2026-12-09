@@ -2185,10 +2185,10 @@ try {
   (New-Object Random 11).NextBytes($data)
   [IO.File]::WriteAllBytes($plainF, $data)
   Protect-SebFile -Source $plainF -Destination "$plainF.enc" -Key $dek
-  Assert ((Get-Item "$plainF.enc").Length -eq ($data.Length + 40 + 32 + (16 - $data.Length % 16))) 'the encrypted file is header + padded ciphertext + tag, nothing more'
+  Assert ((Get-Item "$plainF.enc").Length -eq ($data.Length + 42 + 32 + (16 - $data.Length % 16))) 'the encrypted file is header + empty context + padded ciphertext + tag, nothing more'
   Assert ((Get-SebEncryptedKeyId "$plainF.enc") -eq (Get-SebKeyId $dek)) 'the header names the key it was written with'
   $raw = [IO.File]::ReadAllBytes("$plainF.enc")
-  Assert (-not ([System.Text.Encoding]::ASCII.GetString($raw, 72, 64) -eq [System.Text.Encoding]::ASCII.GetString($data, 32, 64))) 'the body is not the plaintext'
+  Assert (-not ([System.Text.Encoding]::ASCII.GetString($raw, 74, 64) -eq [System.Text.Encoding]::ASCII.GetString($data, 32, 64))) 'the body is not the plaintext'
   Unprotect-SebFile -Source "$plainF.enc" -Destination "$plainF.back" -Keyring $ring
   Assert ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$plainF.back").Hash) 'decrypting gives back the identical file (multi-chunk)'
   [IO.File]::WriteAllBytes("$encRoot\empty.bak", (New-Object byte[] 0))
@@ -2211,6 +2211,82 @@ try {
   Assert ($msg -like '*key*ImportEncryptionKey*') 'a missing key says which one, and how to get it back'
   $msg = ''; try { Unprotect-SebFile -Source $plainF -Destination "$encRoot\np.out" -Keyring $ring } catch { $msg = $_.Exception.Message }
   Assert ($msg -like '*not an encrypted backup*') 'a plain file handed to decryption is named as such'
+
+  # ---- ENC-1b. SEBENC02: the authenticated context block -------------------------------
+  $ctxLine = Get-SebEncContextLine @{ Host = 'H'; Instance = 'I'; Db = 'APPDB'; PlainName = 'APPDB_20261029-120000.bak'; SidecarHash = '-' }
+  Assert ($ctxLine -ceq 'seb-ctx-v1|H|I|APPDB|APPDB_20261029-120000.bak|-') 'the context line has the exact seb-ctx-v1 shape'
+  $cp = ConvertFrom-SebEncContextLine $ctxLine
+  Assert ($cp.Host -eq 'H' -and $cp.Instance -eq 'I' -and $cp.Db -eq 'APPDB' -and $cp.PlainName -eq 'APPDB_20261029-120000.bak' -and $cp.Sidecar -eq '-') 'the context line parses back to its five fields'
+  foreach ($bad in @('seb-ctx-v1|H|I|APPDB|x', 'seb-ctx-v1|H|I|APPDB|x|-|extra', 'seb-ctx-v2|H|I|APPDB|x|-', '')) {
+    $m = ''; try { [void](ConvertFrom-SebEncContextLine $bad) } catch { $m = $_.Exception.Message }
+    Assert ($m -like '*seb-ctx-v1*5 fields*') "a malformed context line is refused with a clear message ('$bad')"
+  }
+  foreach ($k in @('Host', 'Instance', 'Db', 'PlainName', 'SidecarHash')) {
+    foreach ($ch in @('|', "`n")) {
+      $h = @{ Host = 'H'; Instance = 'I'; Db = 'APPDB'; PlainName = 'x.bak'; SidecarHash = '-' }; $h[$k] = "a${ch}b"
+      $m = ''; try { [void](Get-SebEncContextLine $h) } catch { $m = $_.Exception.Message }
+      Assert ($m -like "*$k*pipe or a line break*") "a $k containing a separator or line break is refused"
+    }
+  }
+  $ctxB = [System.Text.Encoding]::ASCII.GetBytes($ctxLine)
+  Protect-SebFile -Source $plainF -Destination "$plainF.v2" -Key $dek -Context $ctxB
+  $v2 = [IO.File]::ReadAllBytes("$plainF.v2")
+  Assert ([System.Text.Encoding]::ASCII.GetString($v2, 0, 8) -ceq 'SEBENC02') 'a file written with a context is SEBENC02'
+  Assert ((($v2[40] * 256) + $v2[41]) -eq $ctxB.Length) 'ctxLen is a big-endian uint16 at offset 40'
+  Assert ([System.Text.Encoding]::ASCII.GetString($v2, 42, $ctxB.Length) -ceq $ctxLine) 'the context follows ctxLen, in the clear'
+  Assert ($v2.Length -eq ($data.Length + 42 + $ctxB.Length + 32 + (16 - $data.Length % 16))) 'v2 is header + ctxLen + ctx + padded ciphertext + tag'
+  Assert ((Get-SebEncryptedKeyId "$plainF.v2") -eq (Get-SebKeyId $dek)) 'a v2 header names its key'
+  Unprotect-SebFile -Source "$plainF.v2" -Destination "$plainF.v2back" -Keyring $ring
+  Assert ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$plainF.v2back").Hash) 'a multi-chunk v2 file decrypts to the identical bytes (hash match)'
+  # the MAC covers magic | keyId | IV | ctxLen | ctx | ciphertext: an independent recomputation must equal the tag
+  $mk = Get-SebSubKey -Master $dek -Label 'seb-file-mac-v1'
+  $hm = New-Object System.Security.Cryptography.HMACSHA256(, $mk)
+  $recomputed = $hm.ComputeHash($v2, 0, $v2.Length - 32); $hm.Dispose()
+  $tagV2 = New-Object byte[] 32; [Array]::Copy($v2, $v2.Length - 32, $tagV2, 0, 32)
+  Assert (Test-SebFixedTimeEqual $recomputed $tagV2) 'the tag is HMAC-SHA256 over every byte before it, context included'
+  # flip one byte in each authenticated region: all must be refused, and nothing written
+  foreach ($case in @(@('ctx first byte', 42), @('ctx last byte', (42 + $ctxB.Length - 1)), @('ctxLen low byte', 41), @('ctxLen high byte', 40), @('magic', 7), @('keyId', 12), @('IV', 30), @('ciphertext', (42 + $ctxB.Length + 100)))) {
+    $t = [byte[]]$v2.Clone(); $t[$case[1]] = $t[$case[1]] -bxor 0x01
+    [IO.File]::WriteAllBytes("$encRoot\v2t.enc", $t)
+    if (Test-Path "$encRoot\v2t.out") { Remove-Item "$encRoot\v2t.out" -Force }
+    $refused = $false; $m = ''
+    try { Unprotect-SebFile -Source "$encRoot\v2t.enc" -Destination "$encRoot\v2t.out" -Keyring $ring } catch { $refused = $true; $m = $_.Exception.Message }
+    Assert ($refused -and -not (Test-Path "$encRoot\v2t.out")) "a flipped byte in the v2 $($case[0]) is refused and nothing is written ($m)"
+  }
+  $t = [byte[]]$v2.Clone(); $t[41] = $t[41] -bxor 0x01; [IO.File]::WriteAllBytes("$encRoot\v2t.enc", $t)
+  $m = ''; try { Unprotect-SebFile -Source "$encRoot\v2t.enc" -Destination "$encRoot\v2t.out" -Keyring $ring } catch { $m = $_.Exception.Message }
+  Assert ($m -like '*integrity check*') 'a changed ctxLen is caught by the integrity check, not by a decrypt error'
+  # a context swapped for another well-formed one (same length) is the relocation attack: refused
+  $other = [System.Text.Encoding]::ASCII.GetBytes((Get-SebEncContextLine @{ Host = 'X'; Instance = 'I'; Db = 'APPDB'; PlainName = 'APPDB_20261029-120000.bak'; SidecarHash = '-' }))
+  $t = [byte[]]$v2.Clone(); [Array]::Copy($other, 0, $t, 42, $other.Length); [IO.File]::WriteAllBytes("$encRoot\v2t.enc", $t)
+  $m = ''; try { Unprotect-SebFile -Source "$encRoot\v2t.enc" -Destination "$encRoot\v2t.out" -Keyring $ring } catch { $m = $_.Exception.Message }
+  Assert ($m -like '*integrity check*') 'swapping in another valid context block is refused'
+  # empty and absent context both stay SEBENC02 and round-trip
+  foreach ($cc in @((New-Object byte[] 0), $null)) {
+    Protect-SebFile -Source $plainF -Destination "$encRoot\e2.enc" -Key $dek -Context $cc
+    $e2 = [IO.File]::ReadAllBytes("$encRoot\e2.enc")
+    Assert ([System.Text.Encoding]::ASCII.GetString($e2, 0, 8) -ceq 'SEBENC02' -and $e2[40] -eq 0 -and $e2[41] -eq 0) 'an empty or absent context is a zero-length SEBENC02 context'
+    Unprotect-SebFile -Source "$encRoot\e2.enc" -Destination "$encRoot\e2.out" -Keyring $ring
+    Assert ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$encRoot\e2.out").Hash) 'an empty-context v2 file round-trips'
+  }
+  Protect-SebFile -Source "$encRoot\empty.bak" -Destination "$encRoot\e3.enc" -Key $dek -Context $ctxB
+  Unprotect-SebFile -Source "$encRoot\e3.enc" -Destination "$encRoot\e3.out" -Keyring $ring
+  Assert ((Get-Item "$encRoot\e3.out").Length -eq 0) 'an empty plaintext with a context round-trips'
+  # v1 back-compat: build a SEBENC01 file by hand (the layout older versions wrote) and read it
+  $v1Enc = Get-SebSubKey -Master $dek -Label 'seb-file-enc-v1'
+  $aes1 = [System.Security.Cryptography.Aes]::Create(); $aes1.KeySize = 256; $aes1.Mode = 'CBC'; $aes1.Padding = 'PKCS7'; $aes1.Key = $v1Enc; $aes1.GenerateIV()
+  $ct1 = $aes1.CreateEncryptor().TransformFinalBlock($data, 0, $data.Length)
+  $v1Body = [byte[]]([System.Text.Encoding]::ASCII.GetBytes('SEBENC01' + (Get-SebKeyId $dek)) + $aes1.IV + $ct1)
+  $hm = New-Object System.Security.Cryptography.HMACSHA256(, $mk); $v1Tag = $hm.ComputeHash($v1Body); $hm.Dispose(); $aes1.Dispose()
+  [IO.File]::WriteAllBytes("$encRoot\legacy.enc", [byte[]]($v1Body + $v1Tag))
+  Assert ((Get-SebEncryptedKeyId "$encRoot\legacy.enc") -eq (Get-SebKeyId $dek)) 'Get-SebEncryptedKeyId still reads a v1 header'
+  Unprotect-SebFile -Source "$encRoot\legacy.enc" -Destination "$encRoot\legacy.out" -Keyring $ring
+  Assert ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$encRoot\legacy.out").Hash) 'a SEBENC01 file still decrypts to the identical bytes'
+  foreach ($at in @(12, 45, 5000)) {
+    $t = [IO.File]::ReadAllBytes("$encRoot\legacy.enc"); $t[$at] = $t[$at] -bxor 0x40; [IO.File]::WriteAllBytes("$encRoot\legacyt.enc", $t)
+    $refused = $false; try { Unprotect-SebFile -Source "$encRoot\legacyt.enc" -Destination "$encRoot\legacyt.out" -Keyring $ring } catch { $refused = $true }
+    Assert ($refused -and -not (Test-Path "$encRoot\legacyt.out")) "a tampered SEBENC01 file (byte $at) is still refused"
+  }
 
   # ---- ENC-2. escrow and recovery key -------------------------------------------------
   $rk = New-SebRandomBytes 32

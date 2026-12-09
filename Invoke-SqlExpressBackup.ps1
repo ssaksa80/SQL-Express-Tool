@@ -744,6 +744,7 @@ function Unprotect-SebSecureString {
 # =====================================================================
 
 $script:SebEncMagic = 'SEBENC01'
+$script:SebEncMagicV2 = 'SEBENC02'   # v1 plus an authenticated context block (ctxLen uint16 BE | ctx) before the ciphertext
 $script:SebEncHeaderLength = 40   # magic 8 + key id 16 + IV 16
 
 # The platform floor. Two members the encryption stands on first shipped in .NET Framework
@@ -810,8 +811,31 @@ function Get-SebStreamMac {
   finally { $mac.Dispose() }
 }
 
+# The context a SEBENC02 file carries: where the backup was taken (host, instance, database),
+# its plain file name and the hash of its sidecar. It sits inside the MAC, so a backup that is
+# relocated, substituted or renamed fails verification instead of restoring quietly.
+function Get-SebEncContextLine {
+  param([hashtable]$Ctx)
+  $vals = @()
+  foreach ($k in @('Host', 'Instance', 'Db', 'PlainName', 'SidecarHash')) {
+    $v = [string]$Ctx[$k]
+    if ($v.Contains('|') -or $v.Contains("`r") -or $v.Contains("`n")) { throw ('encryption context field {0} may not contain a pipe or a line break' -f $k) }
+    $vals += $v
+  }
+  return ('seb-ctx-v1|' + ($vals -join '|'))
+}
+
+function ConvertFrom-SebEncContextLine {
+  param([string]$Line)
+  $f = @($Line -split '\|')
+  if ($f.Count -ne 6 -or $f[0] -ne 'seb-ctx-v1') { throw 'the encryption context is not a seb-ctx-v1 line with 5 fields' }
+  return @{ Host = $f[1]; Instance = $f[2]; Db = $f[3]; PlainName = $f[4]; Sidecar = $f[5] }
+}
+
 function Protect-SebFile {
-  param([string]$Source, [string]$Destination, [byte[]]$Key)
+  param([string]$Source, [string]$Destination, [byte[]]$Key, [byte[]]$Context)
+  if ($null -eq $Context) { $Context = New-Object byte[] 0 }
+  if ($Context.Length -gt 65535) { throw 'the encryption context is longer than 65535 bytes' }
   $encKey = Get-SebSubKey -Master $Key -Label 'seb-file-enc-v1'
   $macKey = Get-SebSubKey -Master $Key -Label 'seb-file-mac-v1'
   $aes = [System.Security.Cryptography.Aes]::Create()
@@ -824,10 +848,12 @@ function Protect-SebFile {
     $aes.GenerateIV()
     $in = [System.IO.File]::OpenRead($Source)
     $out = New-Object System.IO.FileStream($Destination, [System.IO.FileMode]::Create, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-    $header = [byte[]]([System.Text.Encoding]::ASCII.GetBytes($script:SebEncMagic + (Get-SebKeyId $Key)) + $aes.IV)
+    $ctxLen = [byte[]]@(([int]($Context.Length -shr 8) -band 255), ([int]($Context.Length -band 255)))   # uint16 big-endian
+    $header = [byte[]]([System.Text.Encoding]::ASCII.GetBytes($script:SebEncMagicV2 + (Get-SebKeyId $Key)) + $aes.IV + $ctxLen + $Context)
     $out.Write($header, 0, $header.Length)
     $cs = New-Object System.Security.Cryptography.CryptoStream($out, $aes.CreateEncryptor(), [System.Security.Cryptography.CryptoStreamMode]::Write, $true)
     try { $in.CopyTo($cs, 1048576); $cs.FlushFinalBlock() } finally { $cs.Dispose() }
+    # The MAC runs over every byte written so far: magic | keyId | IV | ctxLen | ctx | ciphertext.
     $tag = Get-SebStreamMac -Stream $out -Length $out.Length -MacKey $macKey
     [void]$out.Seek(0, [System.IO.SeekOrigin]::End)
     $out.Write($tag, 0, $tag.Length)
@@ -854,7 +880,10 @@ function Get-SebEncryptedKeyId {
     $h = New-Object byte[] 24
     [void]$fs.Read($h, 0, 24)
     $text = [System.Text.Encoding]::ASCII.GetString($h)
-    if (-not $text.StartsWith($script:SebEncMagic, [System.StringComparison]::Ordinal)) { return '' }
+    $magic = $text.Substring(0, 8)
+    if ($magic -ceq $script:SebEncMagic) { }
+    elseif ($magic -ceq $script:SebEncMagicV2) { if ($fs.Length -lt ($script:SebEncHeaderLength + 2 + 32)) { return '' } }
+    else { return '' }
     return $text.Substring(8)
   }
   finally { $fs.Dispose() }
@@ -884,6 +913,20 @@ function Unprotect-SebFile {
     if (-not (Test-SebFixedTimeEqual -Left $expected -Right $tag)) {
       throw ('{0} failed its integrity check - it has been altered or damaged, and was not restored' -f (Split-Path -Leaf $Source))
     }
+    # Only now, with the MAC verified, is the layout trusted: v1 ciphertext starts at 40; v2 has
+    # ctxLen (uint16 BE) at 40 and the ciphertext after the context. The context is not compared
+    # to anything here - it only has to be authentic; the caller decides what it must say.
+    $mg = New-Object byte[] 8
+    [void]$in.Seek(0, [System.IO.SeekOrigin]::Begin)
+    [void]$in.Read($mg, 0, 8)
+    $cipherStart = $script:SebEncHeaderLength
+    if ([System.Text.Encoding]::ASCII.GetString($mg) -ceq $script:SebEncMagicV2) {
+      $cl = New-Object byte[] 2
+      [void]$in.Seek($script:SebEncHeaderLength, [System.IO.SeekOrigin]::Begin)
+      [void]$in.Read($cl, 0, 2)
+      $cipherStart = $script:SebEncHeaderLength + 2 + (([int]$cl[0] -shl 8) -bor [int]$cl[1])
+      if ($cipherStart -gt $bodyLength) { throw ('{0} has a malformed context block' -f (Split-Path -Leaf $Source)) }
+    }
     $iv = New-Object byte[] 16
     [void]$in.Seek(24, [System.IO.SeekOrigin]::Begin)
     [void]$in.Read($iv, 0, 16)
@@ -896,7 +939,8 @@ function Unprotect-SebFile {
     $cs = New-Object System.Security.Cryptography.CryptoStream($out, $aes.CreateDecryptor(), [System.Security.Cryptography.CryptoStreamMode]::Write, $true)
     try {
       $buf = New-Object byte[] 1048576
-      $left = $bodyLength - $script:SebEncHeaderLength
+      [void]$in.Seek($cipherStart, [System.IO.SeekOrigin]::Begin)
+      $left = $bodyLength - $cipherStart
       while ($left -gt 0) {
         $n = $in.Read($buf, 0, [int][math]::Min([long]$buf.Length, $left))
         if ($n -le 0) { throw 'the file ended early' }
