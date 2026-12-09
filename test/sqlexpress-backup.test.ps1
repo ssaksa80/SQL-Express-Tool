@@ -2805,4 +2805,169 @@ foreach ($job in @('--configure-alerts', '--test-alert', '--clear-alerts', '--te
   Assert ($appSrc -match [regex]::Escape('"' + $job + '"')) "App.cs handles the $job job"
 }
 
+# ---- 20. the schedule can run as a domain account instead of SYSTEM ---------------
+# SYSTEM reaches a remote share as the computer account, which often has no rights on
+# it. Backslashes are built with [char]92 so no layer can eat one.
+$bs = [string][char]92
+$acct = 'CONTOSO' + $bs + 'svc-backup'
+Assert ((Get-SebTaskAccountName '') -eq '') 'no account asked for is empty'
+Assert ((Get-SebTaskAccountName '  system ') -eq 'SYSTEM') 'SYSTEM is recognised in any case, trimmed'
+Assert ((Get-SebTaskAccountName ('NT AUTHORITY' + $bs + 'SYSTEM')) -eq 'SYSTEM') 'and in its long form'
+Assert ((Get-SebTaskAccountName $acct) -eq $acct) 'DOMAIN\user is accepted as typed'
+Assert ((Get-SebTaskAccountName 'svc@contoso.example') -eq 'svc@contoso.example') 'user@domain is accepted'
+foreach ($bad in @('svc', ('a' + $bs), ($bs + 'b'), ('a' + $bs + 'b' + $bs + 'c'), ($acct + '"'), ($acct + "'"), ($acct + "`n-x"), ($acct + ';calc'), ($acct + '$(1)'))) {
+  $threw = $false
+  try { [void](Get-SebTaskAccountName $bad) } catch { $threw = $true }
+  Assert $threw ('a malformed account name is refused: ' + ($bad -replace "`n", '<nl>'))
+}
+
+Assert ((Resolve-SebTaskAccount -Requested '' -Existing '') -eq '') 'nothing asked, nothing existing: SYSTEM'
+Assert ((Resolve-SebTaskAccount -Requested $acct -Existing '') -eq $acct) 'a requested account wins'
+Assert ((Resolve-SebTaskAccount -Requested 'SYSTEM' -Existing 'svc-backup') -eq '') '-TaskUser SYSTEM goes back to SYSTEM deliberately'
+$msg = ''
+try { [void](Resolve-SebTaskAccount -Requested '' -Existing 'svc-backup') } catch { $msg = $_.Exception.Message }
+Assert ($msg -match 'svc-backup' -and $msg -match '-TaskUser') 'a re-register never silently drops an account schedule back to SYSTEM'
+
+Assert ((Get-SebScheduledAccount $null) -eq '') 'no task means no account'
+Assert ((Get-SebScheduledAccount ([pscustomobject]@{ Principal = [pscustomobject]@{ LogonType = 'ServiceAccount'; UserId = 'SYSTEM' } })) -eq '') 'a SYSTEM task is not an account task'
+Assert ((Get-SebScheduledAccount ([pscustomobject]@{ Principal = [pscustomobject]@{ LogonType = 'Password'; UserId = 'svc-backup' } })) -eq 'svc-backup') 'a password task reports its account'
+
+# the one place tasks get registered, driven with the scheduler cmdlets stubbed
+$script:regCalls = New-Object System.Collections.ArrayList
+$script:stubExisting = $null
+function Register-ScheduledTask { param($TaskName, $Action, $Trigger, $Principal, $Settings, $User, $Password, $RunLevel, [switch]$Force) [void]$script:regCalls.Add([pscustomobject]@{ Name = $TaskName; User = $User; Password = $Password; RunLevel = [string]$RunLevel; Principal = $Principal }) }
+function Get-ScheduledTask { param($TaskName, $ErrorAction) return $script:stubExisting }
+function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) return [pscustomobject]@{ UserId = $UserId } }
+try {
+  $sec = New-Object System.Security.SecureString
+  foreach ($c in 'not-a-real-pw'.ToCharArray()) { $sec.AppendChar($c) }
+
+  Set-SebTaskIdentity -Account $acct -Password $sec
+  Register-SebTask -TaskName 't1' -Action 'a' -Trigger 'tr' -Settings 's'
+  Assert ($regCalls[0].User -eq $acct -and $regCalls[0].Password -eq 'not-a-real-pw' -and $regCalls[0].RunLevel -eq 'Highest') 'an account install registers with that user, its password and highest privileges'
+  Assert ($null -eq $regCalls[0].Principal) 'and not with a SYSTEM principal as well'
+
+  $regCalls.Clear()
+  Set-SebTaskIdentity -Account ''
+  $script:stubExisting = [pscustomobject]@{ Principal = [pscustomobject]@{ LogonType = 'Password'; UserId = 'svc-backup' } }
+  Register-SebTask -TaskName 't1' -Action 'a' -Trigger 'tr' -Settings 's'
+  Assert ($regCalls.Count -eq 1 -and $regCalls[0].Principal.UserId -eq 'SYSTEM') 'a decided SYSTEM install replaces an account task'
+
+  $regCalls.Clear()
+  Reset-SebTaskIdentity
+  Register-SebTask -TaskName 't1' -Action 'a' -Trigger 'tr' -Settings 's' 3>$null
+  Assert ($regCalls.Count -eq 0) 'an undecided re-register (alerts, offsite) leaves an account task alone'
+
+  $script:stubExisting = $null
+  Register-SebTask -TaskName 't2' -Action 'a' -Trigger 'tr' -Settings 's'
+  Assert ($regCalls.Count -eq 1 -and $regCalls[0].Principal.UserId -eq 'SYSTEM') 'and creates a missing task as SYSTEM, as before'
+
+  $threw = $false
+  try { Set-SebTaskIdentity -Account $acct -Password (New-Object System.Security.SecureString) } catch { $threw = $true }
+  Assert $threw 'an empty password is refused'
+}
+finally {
+  Remove-Item -LiteralPath Function:Register-ScheduledTask, Function:Get-ScheduledTask, Function:New-ScheduledTaskPrincipal -ErrorAction SilentlyContinue
+  Reset-SebTaskIdentity -ErrorAction SilentlyContinue
+}
+
+# integration: the probe script the account runs, executed for real in a child process
+$probeDir = Join-Path $env:TEMP ('seb-acct-' + [Guid]::NewGuid().ToString('N'))
+$shareDir = Join-Path $probeDir "sh'are"
+[void](New-Item -ItemType Directory -Path $shareDir -Force)
+try {
+  $runProbe = {
+    param($Folder, [switch]$NeedAdmin)
+    $res = Join-Path $probeDir 'result.txt'
+    $ps1 = Join-Path $probeDir 'probe.ps1'
+    Remove-Item -LiteralPath $res -Force -ErrorAction SilentlyContinue
+    Set-Content -LiteralPath $ps1 -Encoding ASCII -Value (Get-SebAccountProbeBody -ProbeFile (Join-Path $Folder 'p.tmp') -ResultFile $res -DataSource '' -SkipAdminCheck:(-not $NeedAdmin))
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $ps1
+    return (Get-Content -LiteralPath $res -Raw).Trim()
+  }
+  Assert ((& $runProbe $shareDir) -eq 'OK') 'the probe reports OK on a writable folder (quote in the path included)'
+  Assert (-not (Test-Path -LiteralPath (Join-Path $shareDir 'p.tmp'))) 'and removes its probe file'
+  Assert ((& $runProbe (Join-Path $probeDir 'missing')) -match '^FAIL ') 'and FAIL with the reason when it cannot write'
+  if (-not (Test-SebElevated)) {
+    Assert ((& $runProbe $shareDir -NeedAdmin) -match '^FAIL .*administrator') 'an account that is not a local administrator is refused'
+  }
+}
+finally { Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue }
+
+# ---- 21. trying to break the account path ------------------------------------------
+# PowerShell treats typographic quotes as single quotes, so a folder name carrying one
+# must not end the literal in a generated script.
+foreach ($q in @(0x2018, 0x2019, 0x201A, 0x201B)) {
+  $evil = 'x' + [char]$q + '; throw 1 #'
+  $back = & ([scriptblock]::Create((Get-SebPsLiteral $evil)))
+  Assert ($back -ceq $evil) ('a quote U+{0:X4} stays data inside a generated literal' -f $q)
+}
+
+# choosing the identity, with the real probe replaced
+$script:probeAnswer = [pscustomobject]@{ Ok = $true; Detail = 'ok' }
+$script:probeSeen = $null
+$realProbe = ${function:Test-SebTaskAccount}
+function Test-SebTaskAccount { param($Share, $DataSource, $TimeoutSec) $script:probeSeen = [pscustomobject]@{ Share = $Share; DataSource = $DataSource }; return $script:probeAnswer }
+$newSecrets = {
+  param([string]$Json)
+  Add-Type -AssemblyName System.Security
+  $f = Join-Path $env:TEMP ('seb-sec-' + [Guid]::NewGuid().ToString('N') + '.bin')
+  $sealed = [System.Security.Cryptography.ProtectedData]::Protect([System.Text.Encoding]::UTF8.GetBytes($Json), $null, 'CurrentUser')
+  Set-Content -LiteralPath $f -Value ([Convert]::ToBase64String($sealed)) -Encoding ASCII
+  return $f
+}
+try {
+  $user = 'CONTOSO' + [string][char]92 + 'svc-backup'
+  $cfg = [pscustomobject]@{ SharePath = 'S'; UseWindowsAuth = $false; DataSource = 'D' }
+
+  $f = & $newSecrets '{"Password":"pa''ss \"w\" $(x) not-real"}'
+  Initialize-SebTaskIdentity -Requested $user -Existing '' -Config $cfg -SecretsFile $f 6>$null
+  Assert ($script:SebTaskAccount -eq $user) 'the account is chosen once the probe passes'
+  Assert ((New-Object System.Net.NetworkCredential('', $script:SebTaskPassword)).Password -ceq 'pa''ss "w" $(x) not-real') 'a password full of quotes and sigils arrives byte for byte'
+  Assert (-not (Test-Path -LiteralPath $f)) 'the secrets file is deleted after reading'
+  Assert ($script:probeSeen.DataSource -eq '') 'with a SQL login the account is not asked to log in to SQL'
+
+  $cfg.UseWindowsAuth = $true
+  $f = & $newSecrets '{"Password":"not-real"}'
+  Initialize-SebTaskIdentity -Requested $user -Existing '' -Config $cfg -SecretsFile $f 6>$null
+  Assert ($script:probeSeen.DataSource -eq 'D') 'with Windows authentication it is'
+
+  Reset-SebTaskIdentity
+  $script:probeAnswer = [pscustomobject]@{ Ok = $false; Detail = 'Access is denied' }
+  $f = & $newSecrets '{"Password":"not-real"}'
+  $msg = ''
+  try { Initialize-SebTaskIdentity -Requested $user -Existing '' -Config $cfg -SecretsFile $f 6>$null } catch { $msg = $_.Exception.Message }
+  Assert ($msg -match 'Access is denied' -and $msg -match 'Nothing has been changed') 'a failed probe stops the install with the reason'
+  Assert ($msg -notmatch 'not-real') 'and never echoes the password'
+  Assert (-not $script:SebTaskAccount -and -not $script:SebTaskDecided) 'leaving no identity behind'
+  Assert (-not (Test-Path -LiteralPath $f)) 'and no secrets file'
+
+  foreach ($case in @(@{ Json = '{}'; What = 'a secrets file without a password' }, @{ Json = 'not json'; What = 'a corrupt secrets file' })) {
+    $f = & $newSecrets $case.Json
+    $threw = $false
+    try { Initialize-SebTaskIdentity -Requested $user -Existing '' -Config $cfg -SecretsFile $f 6>$null } catch { $threw = $true }
+    Assert ($threw -and -not (Test-Path -LiteralPath $f)) ($case.What + ' is refused and removed')
+  }
+
+  $f = & $newSecrets '{"Password":"not-real"}'
+  $threw = $false
+  try { Initialize-SebTaskIdentity -Requested 'bad name"' -Existing '' -Config $cfg -SecretsFile $f 6>$null } catch { $threw = $true }
+  Assert ($threw -and -not (Test-Path -LiteralPath $f)) 'a bad account name is refused and the secrets file still removed'
+}
+finally {
+  Set-Item -LiteralPath Function:Test-SebTaskAccount -Value $realProbe
+  Reset-SebTaskIdentity
+}
+
+# the real engine process must not leave the secrets file behind when it refuses early
+$f = & $newSecrets '{"Password":"not-real"}'
+$cfgEmpty = Join-Path $env:TEMP ('seb-nocfg-' + [Guid]::NewGuid().ToString('N'))
+$ErrorActionPreference = 'Continue'
+& powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -Install -TaskUser 'a@b.example' -TaskSecretsFile $f -ConfigDir $cfgEmpty *> $null
+$refusal = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+Assert ($refusal -ne 0) 'an install that cannot proceed exits non-zero'
+Assert (-not (Test-Path -LiteralPath $f)) 'and does not leave the password file in TEMP'
+Remove-Item -LiteralPath $cfgEmpty -Recurse -Force -ErrorAction SilentlyContinue
+
 Write-Host 'ALL PASS'

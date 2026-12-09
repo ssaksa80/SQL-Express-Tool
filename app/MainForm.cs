@@ -487,8 +487,8 @@ class MainForm : Form
         btnRunNow.Click += delegate { RunEngine("-Run", true, "run"); };
         btnRestore = Act("Restore", "Browse backup sets and restore a database.", false);
         btnRestore.Click += delegate { OpenRestore(); };
-        btnInstall = Act("Install schedule", "Every database, on the interval above, as SYSTEM.", false);
-        btnInstall.Click += delegate { RunEngine("-Install -As Task", true, "install"); };
+        btnInstall = Act("Install schedule", "Every database, on the interval above, as SYSTEM or an account.", false);
+        btnInstall.Click += delegate { InstallSchedule(); };
         btnUninstall = Act("Uninstall schedule", "Stops the schedule. Backups are not touched.", true);
         btnUninstall.Click += delegate { RunEngine("-Uninstall", true, "uninstall"); };
         btnFull = Act("Full install", "Make a local share, set up, schedule, back up now.", true);
@@ -653,6 +653,44 @@ class MainForm : Form
         RunEngine(a.ToString(), true, "setup");
     }
 
+    void InstallSchedule()
+    {
+        // Same elevation gate as every other action, asked BEFORE a password is typed.
+        if (!amElevated) { RunEngine("-Install -As Task", true, "install"); return; }
+        if (busy) { return; }
+        using (RunAsDialog d = new RunAsDialog())
+        {
+            if (d.ShowDialog(this) != DialogResult.OK) { return; }
+            string args = "-Install -As Task";
+            if (d.Account.Length > 0)
+            {
+                // The password goes through a DPAPI-protected file the engine deletes after
+                // reading, never the command line.
+                string file;
+                try { file = WriteSecretsFile(d.Password); }
+                catch (Exception ex) { Say("could not protect the password: " + ex.Message); return; }
+                args += " -TaskUser \"" + d.Account + "\"";
+                if (!d.Account.Equals("SYSTEM", StringComparison.OrdinalIgnoreCase)) { args += " -TaskSecretsFile \"" + file + "\""; }
+                else { File.Delete(file); }
+            }
+            RunEngine(args, true, "install");
+        }
+    }
+
+    // DPAPI CurrentUser, base64 JSON - what the engine's secrets-file reader expects.
+    static string WriteSecretsFile(string password)
+    {
+        Dictionary<string, string> secrets = new Dictionary<string, string>();
+        secrets["Password"] = password;
+        byte[] plain = Encoding.UTF8.GetBytes(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(secrets));
+        byte[] sealedBytes = System.Security.Cryptography.ProtectedData.Protect(plain, null,
+            System.Security.Cryptography.DataProtectionScope.CurrentUser);
+        Array.Clear(plain, 0, plain.Length);
+        string file = Path.Combine(Path.GetTempPath(), "seb-task-" + Guid.NewGuid().ToString("N") + ".bin");
+        File.WriteAllText(file, Convert.ToBase64String(sealedBytes));
+        return file;
+    }
+
     // There is no server to bypass any more, so this dialog IS the boundary rather
     // than a convenience in front of one. It stays a typed phrase because this is
     // the action that creates a share, schedules a permanent job, and starts backing
@@ -815,6 +853,69 @@ class MainForm : Form
             Thread.Sleep(400);
         }
         try { File.Delete(path); } catch { }
+    }
+}
+
+// Who the schedule runs as. Blank means SYSTEM, which reaches a remote share as the
+// computer account; a domain account is for a share only that account may write.
+class RunAsDialog : Form
+{
+    readonly TextBox txtUser = new TextBox();
+    readonly TextBox txtPassword = new TextBox();
+
+    public string Account { get { return txtUser.Text.Trim(); } }
+    public string Password { get { return txtPassword.Text; } }
+
+    public RunAsDialog()
+    {
+        Text = "Install schedule";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        StartPosition = FormStartPosition.CenterParent;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        ClientSize = new Size(460, 230);
+
+        Label intro = new Label();
+        intro.Text = "Leave the account blank to run as SYSTEM. If only a domain account can write to the share, " +
+            "enter it (DOMAIN\\user). It must be a local administrator here. Windows Task Scheduler keeps the password.";
+        intro.SetBounds(16, 12, 428, 62);
+
+        Label lblUser = new Label();
+        lblUser.Text = "Account (optional)";
+        lblUser.SetBounds(16, 82, 428, 18);
+        txtUser.SetBounds(16, 100, 428, 24);
+
+        Label lblPassword = new Label();
+        lblPassword.Text = "Password";
+        lblPassword.SetBounds(16, 134, 428, 18);
+        txtPassword.SetBounds(16, 152, 428, 24);
+        txtPassword.UseSystemPasswordChar = true;
+
+        Button ok = new Button();
+        ok.Text = "Install";
+        ok.SetBounds(268, 190, 84, 28);
+        ok.Click += delegate
+        {
+            if (Account.IndexOf('"') >= 0 || Account.EndsWith("\\"))
+            {
+                MessageBox.Show(this, "Enter the account as DOMAIN\\user or user@domain.", Text);
+                return;
+            }
+            if (Account.Length > 0 && Password.Length == 0)
+            {
+                MessageBox.Show(this, "Enter the password for " + Account + ".", Text);
+                return;
+            }
+            DialogResult = DialogResult.OK;
+        };
+        Button cancel = new Button();
+        cancel.Text = "Cancel";
+        cancel.SetBounds(360, 190, 84, 28);
+        cancel.DialogResult = DialogResult.Cancel;
+
+        Controls.AddRange(new Control[] { intro, lblUser, txtUser, lblPassword, txtPassword, ok, cancel });
+        AcceptButton = ok;
+        CancelButton = cancel;
     }
 }
 

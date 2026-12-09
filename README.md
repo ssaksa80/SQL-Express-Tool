@@ -136,6 +136,33 @@ setup, and a folder an administrator just created grants that account nothing.
 **Backup compression is decided by error number, not message text.** Error 1844 is
 stable across versions; the wording is not, and is localized.
 
+## Running the schedule as a domain account
+
+The schedule runs as SYSTEM by default, which reaches a remote share as the computer
+account. If only a domain account may write to the share, give the schedule that account:
+
+```powershell
+# elevated; you are asked for the password
+.\Invoke-SqlExpressBackup.ps1 -Install -As Task -TaskUser CONTOSO\svc-sqlbackup
+# move an existing schedule to it, or back to SYSTEM
+.\Invoke-SqlExpressBackup.ps1 -Reschedule -TaskUser CONTOSO\svc-sqlbackup
+.\Invoke-SqlExpressBackup.ps1 -Reschedule -TaskUser SYSTEM
+```
+
+In the WinForms app, **Install schedule** asks for the account.
+
+- The account must be a **local administrator** on the server, and be able to write to the
+  share. With Windows authentication it also needs a SQL login with `sysadmin` or
+  `dbcreator`. All of this is checked, by running as the account, before anything is
+  registered.
+- Windows Task Scheduler stores the password; the tool does not. Prefer a dedicated
+  service account over a person's or a domain administrator: anyone who is an
+  administrator on this server can recover a stored task password.
+- After a password change, run `-Reschedule -TaskUser` again.
+- Any other `-Reschedule` (including **Save settings** in the WPF app) on such a schedule is
+  refused unless `-TaskUser` is passed, so it can never fall back to SYSTEM unnoticed.
+- `-As Service` and `-FullInstall` use SYSTEM only.
+
 ## Alerting
 
 A failure nobody sees is the worst kind on an unattended server, so the engine tells
