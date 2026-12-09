@@ -2261,6 +2261,15 @@ try {
   $t = [byte[]]$v2.Clone(); [Array]::Copy($other, 0, $t, 42, $other.Length); [IO.File]::WriteAllBytes("$encRoot\v2t.enc", $t)
   $m = ''; try { Unprotect-SebFile -Source "$encRoot\v2t.enc" -Destination "$encRoot\v2t.out" -Keyring $ring } catch { $m = $_.Exception.Message }
   Assert ($m -like '*integrity check*') 'swapping in another valid context block is refused'
+  # the downgrade attack: relabel this v2 file as SEBENC01 so a reader skips the context block. The magic is
+  # inside the MAC, so the stored tag no longer matches and it is refused - the context cannot be stripped by
+  # renaming the format. ASCII '2' (0x32) xor 0x03 -> '1' (0x31), so the 8-byte magic becomes SEBENC01.
+  $t = [byte[]]$v2.Clone(); $t[7] = $t[7] -bxor 0x03
+  Assert ([System.Text.Encoding]::ASCII.GetString($t, 0, 8) -ceq 'SEBENC01') 'the forged magic really reads SEBENC01 (a valid, older magic)'
+  [IO.File]::WriteAllBytes("$encRoot\v2t.enc", $t)
+  if (Test-Path "$encRoot\v2t.out") { Remove-Item "$encRoot\v2t.out" -Force }
+  $m = ''; try { Unprotect-SebFile -Source "$encRoot\v2t.enc" -Destination "$encRoot\v2t.out" -Keyring $ring } catch { $m = $_.Exception.Message }
+  Assert (($m -like '*integrity check*') -and -not (Test-Path "$encRoot\v2t.out")) 'a v2 file relabeled as v1 (SEBENC01) is caught by the MAC, not read without its context'
   # empty and absent context both stay SEBENC02 and round-trip
   foreach ($cc in @((New-Object byte[] 0), $null)) {
     Protect-SebFile -Source $plainF -Destination "$encRoot\e2.enc" -Key $dek -Context $cc
@@ -2272,6 +2281,14 @@ try {
   Protect-SebFile -Source "$encRoot\empty.bak" -Destination "$encRoot\e3.enc" -Key $dek -Context $ctxB
   Unprotect-SebFile -Source "$encRoot\e3.enc" -Destination "$encRoot\e3.out" -Keyring $ring
   Assert ((Get-Item "$encRoot\e3.out").Length -eq 0) 'an empty plaintext with a context round-trips'
+  # a context longer than 255 bytes exercises the big-endian HIGH byte of ctxLen at offset 40
+  $longCtx = [System.Text.Encoding]::ASCII.GetBytes((Get-SebEncContextLine @{ Host = 'H'; Instance = 'I'; Db = 'APPDB'; PlainName = ('A' * 300 + '.bak'); SidecarHash = '-' }))
+  Assert ($longCtx.Length -gt 255) 'the long context really exceeds one length byte'
+  Protect-SebFile -Source $plainF -Destination "$encRoot\lc.enc" -Key $dek -Context $longCtx
+  $lc = [IO.File]::ReadAllBytes("$encRoot\lc.enc")
+  Assert (($lc[40] -ne 0) -and (((($lc[40] * 256) + $lc[41])) -eq $longCtx.Length)) 'ctxLen high byte carries the length past 255'
+  Unprotect-SebFile -Source "$encRoot\lc.enc" -Destination "$encRoot\lc.out" -Keyring $ring
+  Assert ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$encRoot\lc.out").Hash) 'a v2 file with a >255-byte context round-trips'
   # v1 back-compat: build a SEBENC01 file by hand (the layout older versions wrote) and read it
   $v1Enc = Get-SebSubKey -Master $dek -Label 'seb-file-enc-v1'
   $aes1 = [System.Security.Cryptography.Aes]::Create(); $aes1.KeySize = 256; $aes1.Mode = 'CBC'; $aes1.Padding = 'PKCS7'; $aes1.Key = $v1Enc; $aes1.GenerateIV()

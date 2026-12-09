@@ -737,8 +737,9 @@ function Unprotect-SebSecureString {
 # Backup encryption. SQL Express cannot encrypt a backup itself, so the file is
 # encrypted after SQL writes it: compress -> encrypt -> copy.
 #
-# File layout: "SEBENC01" (8) | key id (16 ASCII hex) | IV (16) | AES-256-CBC
-# ciphertext | HMAC-SHA256 (32) over everything before it. Encrypt-then-MAC with
+# File layout v1 "SEBENC01" (8) | key id (16 ASCII hex) | IV (16) | AES-256-CBC
+# ciphertext | HMAC-SHA256 (32) over everything before it. v2 "SEBENC02" inserts
+# ctxLen (uint16 BE) | ctx right after the IV (the MAC covers it too). Encrypt-then-MAC with
 # separate keys derived from the data key, the same construction as the credential
 # seal. Streamed, pure .NET - no Add-Type, which application control can block.
 # =====================================================================
