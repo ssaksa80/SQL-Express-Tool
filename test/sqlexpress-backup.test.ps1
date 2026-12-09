@@ -3034,4 +3034,61 @@ try {
 }
 finally { $script:SebConfigDir = $t7Saved; Remove-Item -LiteralPath $t7Dir -Recurse -Force -ErrorAction SilentlyContinue }
 
+# --- T8: once encryption is established, a non-.enc restore source is dropped / refused ---
+$t8Root = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-t8-' + [guid]::NewGuid().ToString('N'))
+try {
+  $t8Dir = Join-Path $t8Root 'host/inst/APPDB/hourly'
+  New-Item -ItemType Directory -Path $t8Dir -Force | Out-Null
+  $t8Side = '{"FirstLSN":1,"LastLSN":2,"DatabaseBackupLSN":1,"CheckpointLSN":1,"Finish":"2026-09-05T07:00:00.0000000Z"}'
+  $t8v2 = Join-Path $t8Dir 'APPDB_20260905-070000.bak.enc'
+  $t8v1 = Join-Path $t8Dir 'APPDB_20260905-080000.bak.enc'
+  $t8bare = Join-Path $t8Dir 'APPDB_20260905-090000.bak'
+  foreach ($f in @($t8v2, $t8v1, $t8bare)) {
+    Set-Content -LiteralPath $f -Value 'x' -Encoding ASCII
+    Set-Content -LiteralPath ($f + '.meta.json') -Value $t8Side -Encoding ASCII
+  }
+  $n8 = { param($set) @($set | Where-Object { $_.File -notlike '*.enc' }).Count }
+  $e8 = { param($set) @($set | Where-Object { $_.File -like '*.enc' }).Count }
+  $cArgs = @{ Connection = $null; Root = $t8Root; HostName = 'host'; InstanceLabel = 'inst'; Database = 'APPDB' }
+
+  $all = @(Get-SebPointCatalogue @cArgs)
+  Assert ($all.Count -eq 3) 'default (not established): all three files are in the point catalogue'
+  $set = @(Get-SebPointCatalogue @cArgs -Established $true -AllowUnencrypted $false)
+  Assert ((& $n8 $set) -eq 0) 'established: the bare .bak is excluded from the point catalogue'
+  Assert ((& $e8 $set) -eq 2) 'established: both .enc files (v1 and v2 era) are kept'
+  $set2 = @(Get-SebPointCatalogue @cArgs -Established $true -AllowUnencrypted $true)
+  Assert ((& $n8 $set2) -eq 1 -and $set2.Count -eq 3) 'the allow-flag re-admits the bare .bak'
+  $set3 = @(Get-SebPointCatalogue @cArgs -Established $false -AllowUnencrypted $false)
+  Assert ($set3.Count -eq 3) 'not established: nothing is excluded even without the allow-flag'
+
+  $rc = @(Get-SebRestoreCatalogue -Root $t8Root)
+  Assert ($rc.Count -eq 3) 'default: the restore list shows all three files'
+  $rc1 = @(Get-SebRestoreCatalogue -Root $t8Root -Established $true -AllowUnencrypted $false)
+  Assert ($rc1.Count -eq 2 -and @($rc1 | Where-Object { $_.Path -notlike '*.enc' }).Count -eq 0) 'established: the restore list drops the bare .bak, keeps both .enc'
+  $rc2 = @(Get-SebRestoreCatalogue -Root $t8Root -Established $true -AllowUnencrypted $true)
+  Assert ($rc2.Count -eq 3) 'established + allow-flag: the restore list keeps the bare .bak'
+
+  # Retention/status see everything regardless.
+  Assert (@(Get-SebFolderFacts -Directory $t8Dir | Where-Object { $_.FullName -notlike '*.meta.json' }).Count -ge 3) 'Get-SebFolderFacts still sees every file'
+
+  $stage = Join-Path $t8Root 'stage'
+  $msg = ''; $out = $null
+  try { $out = Resolve-SebRestoreSource -File $t8bare -StagingDir $stage -Established $true } catch { $msg = $_.Exception.Message }
+  Assert ($msg -like '*-AllowUnencryptedSource*' -and $null -eq $out) 'established: resolving a bare source is refused, with no output'
+  $msg = ''; $out = $null
+  try { $out = Resolve-SebRestoreSource -File ($t8bare + '.zip') -StagingDir $stage -Established $true } catch { $msg = $_.Exception.Message }
+  Assert ($msg -ne '' -and $null -eq $out) 'established: a .zip source is refused too'
+  $ok8 = Resolve-SebRestoreSource -File $t8bare -StagingDir $stage -Established $true -AllowUnencryptedSource $true
+  Assert ($ok8 -eq $t8bare) 'the allow-flag lets a bare source through'
+  $ok9 = Resolve-SebRestoreSource -File $t8bare -StagingDir $stage
+  Assert ($ok9 -eq $t8bare) 'not established: a bare source resolves as before'
+  $msg = ''; $out = $null
+  try { $out = Get-SebRestoreSource -Connection $null -File $t8bare -Established $true } catch { $msg = $_.Exception.Message }
+  Assert ($msg -like '*-AllowUnencryptedSource*' -and $null -eq $out) 'established: Get-SebRestoreSource refuses a bare source with no output'
+  $gp = Get-SebRestoreSource -Connection $null -File $t8bare -Established $true -AllowUnencryptedSource $true
+  Assert ($gp.Source -eq $t8bare) 'Get-SebRestoreSource honours the allow-flag'
+  Remove-SebRestoreSource $gp
+}
+finally { Remove-Item -LiteralPath $t8Root -Recurse -Force -ErrorAction SilentlyContinue }
+
 Write-Host 'ALL PASS'

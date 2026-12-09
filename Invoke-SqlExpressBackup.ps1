@@ -89,6 +89,7 @@ param(
   [switch]$RestoreCloseConnections,
   [string]$RestoreRecoveryState = 'RECOVERY',
   [switch]$RestoreToPoint,
+  [switch]$AllowUnencryptedSource,
   [string]$Database,
   [datetime]$StopAt,
   [switch]$FullInstall,
@@ -3262,7 +3263,12 @@ function Expand-SebFile {
 # The expanded file lands in StagingDir so it is readable by the SQL service account (the same
 # account RESTORE runs as) and is cleaned up by the caller after the restore.
 function Resolve-SebRestoreSource {
-  param([string]$File, [string]$StagingDir, [hashtable]$Keyring, [string]$SharePath = '')
+  param([string]$File, [string]$StagingDir, [hashtable]$Keyring, [string]$SharePath = '', [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false)
+  # Once encryption is established a plain or .zip source has no authentication at all: it could be
+  # a substituted file. Refuse it unless the operator says so (-AllowUnencryptedSource).
+  if ($Established -and -not $AllowUnencryptedSource -and $File -notlike '*.enc') {
+    throw ('{0} is not encrypted, and encryption is established on this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $File))
+  }
   if ($File -notlike '*.zip' -and $File -notlike '*.enc') { return $File }
   if (-not (Test-Path -LiteralPath $StagingDir)) { [void](New-Item -ItemType Directory -Path $StagingDir -Force) }
   $current = $File
@@ -3297,7 +3303,10 @@ function Resolve-SebRestoreSource {
 # so every compressed set in the restore window read as "SQL cannot read this file".
 # The caller removes .TempDir (Remove-SebRestoreSource) when done.
 function Get-SebRestoreSource {
-  param($Connection, [string]$File, [string]$SharePath = '')
+  param($Connection, [string]$File, [string]$SharePath = '', [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false)
+  if ($Established -and -not $AllowUnencryptedSource -and $File -notlike '*.enc') {
+    throw ('{0} is not encrypted, and encryption is established on this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $File))
+  }
   $dir = Join-Path $env:TEMP ('seb-restore-' + [Guid]::NewGuid().ToString('N'))
   if ($File -like '*.zip' -or $File -like '*.enc') {
     [void](New-Item -ItemType Directory -Path $dir -Force)
@@ -3307,7 +3316,7 @@ function Get-SebRestoreSource {
       catch { Write-SebLog ('could not grant the SQL service account read on the restore temp folder: {0}' -f $_.Exception.Message) 'WARN' }
     }
   }
-  try { $source = Resolve-SebRestoreSource -File $File -StagingDir $dir -SharePath $SharePath }
+  try { $source = Resolve-SebRestoreSource -File $File -StagingDir $dir -SharePath $SharePath -Established $Established -AllowUnencryptedSource $AllowUnencryptedSource }
   catch {
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
     throw
@@ -5152,7 +5161,7 @@ function Resolve-SebLocalShare {
 }
 
 function Get-SebRestoreCatalogue {
-  param([string]$Root)
+  param([string]$Root, [bool]$Established = $false, [bool]$AllowUnencrypted = $true)
   $sets = @()
   if ([string]::IsNullOrWhiteSpace($Root)) { return $sets }
   # Prefer the UNC, because that is what the scheduler writes and what the operator
@@ -5164,6 +5173,10 @@ function Get-SebRestoreCatalogue {
   catch { return $sets }
   # <root>\<host>\<instance>\<database>\<kind>\<db>_<stamp>.bak (or .bak.zip, compressed)
   foreach ($f in @(Get-ChildItem -LiteralPath $Root -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.bak(\.zip)?(\.enc)?$' })) {
+    if ($Established -and -not $AllowUnencrypted -and $f.Name -notlike '*.enc') {
+      Write-SebLog ('excluding {0} from the restore set: not encrypted, and encryption is established (use -AllowUnencryptedSource to include it)' -f $f.Name) 'WARN'
+      continue
+    }
     $kind = Split-Path -Leaf (Split-Path -Parent $f.FullName)
     $db = Split-Path -Leaf (Split-Path -Parent (Split-Path -Parent $f.FullName))
     $stamp = Get-SebStampFromName -Name $f.Name -Fallback $f.LastWriteTime
@@ -5385,12 +5398,18 @@ function Get-SebFactsForFile {
 # into a catalogue for Get-SebRestorePlan. Fulls live in hourly/ and daily/, diffs in
 # diff/, logs in log/.
 function Get-SebPointCatalogue {
-  param($Connection, [string]$Root, [string]$HostName, [string]$InstanceLabel, [string]$Database)
+  param($Connection, [string]$Root, [string]$HostName, [string]$InstanceLabel, [string]$Database, [bool]$Established = $false, [bool]$AllowUnencrypted = $true)
   $cat = New-Object System.Collections.ArrayList
   $map = @{ hourly = 'full'; daily = 'full'; diff = 'diff'; log = 'log' }
   foreach ($folderKind in $map.Keys) {
     $dir = Get-SebBackupPath -Root $Root -HostName $HostName -InstanceLabel $InstanceLabel -Database $Database -Kind $folderKind
     foreach ($fact in @(Get-SebFolderFacts -Directory $dir)) {
+      # Only the restore set is narrowed: a non-.enc file here is a downgrade/substitution risk once
+      # encryption is established. (.enc v1 and v2 both stay - a mixed chain is legitimate.)
+      if ($Established -and -not $AllowUnencrypted -and $fact.FullName -notlike '*.enc') {
+        Write-SebLog ('excluding {0} from the restore set: not encrypted, and encryption is established (use -AllowUnencryptedSource to include it)' -f (Split-Path -Leaf $fact.FullName)) 'WARN'
+        continue
+      }
       try {
         $h = Get-SebFactsForFile -Connection $Connection -File $fact.FullName -Kind $map[$folderKind]
         if ($null -ne $h) { [void]$cat.Add($h) }
@@ -5525,12 +5544,13 @@ function Invoke-SebRestoreToPoint {
   param($Connection, [string]$Root, [string]$HostName, [string]$InstanceLabel,
         [string]$Database, [string]$RestoreAs, [datetime]$StopAt,
         [string]$DataDir, [string]$LogDir, [string]$WorkDir = '',
-        [bool]$Replace = $false, [bool]$CloseConnections = $false)
-  $cat = @(Get-SebPointCatalogue -Connection $Connection -Root $Root -HostName $HostName -InstanceLabel $InstanceLabel -Database $Database)
+        [bool]$Replace = $false, [bool]$CloseConnections = $false,
+        [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false)
+  $cat = @(Get-SebPointCatalogue -Connection $Connection -Root $Root -HostName $HostName -InstanceLabel $InstanceLabel -Database $Database -Established $Established -AllowUnencrypted $AllowUnencryptedSource)
   $plan = Get-SebRestorePlan -Catalogue $cat -StopAt $StopAt
   if ($plan.Error) { throw ('cannot restore to that point in time: ' + $plan.Error) }
   [void](Invoke-SebRestoreSteps -Connection $Connection -Steps $plan.Steps -RestoreAs $RestoreAs -DataDir $DataDir -LogDir $LogDir `
-    -WorkDir $WorkDir -Replace $Replace -CloseConnections $CloseConnections -SharePath $Root)
+    -WorkDir $WorkDir -Replace $Replace -CloseConnections $CloseConnections -SharePath $Root -Established $Established -AllowUnencryptedSource $AllowUnencryptedSource)
 }
 
 # Impure. Run an ordered restore plan (Get-SebRestorePlan or Get-SebLatestRestorePlan) into
@@ -5538,7 +5558,7 @@ function Invoke-SebRestoreToPoint {
 # Returns the full step's file list (sizes included) for callers that need it afterwards.
 function Invoke-SebRestoreSteps {
   param($Connection, [object[]]$Steps, [string]$RestoreAs, [string]$DataDir, [string]$LogDir,
-        [string]$WorkDir = '', [bool]$Replace = $false, [bool]$CloseConnections = $false, [scriptblock]$BeforeRestore, [string]$SharePath = '')
+        [string]$WorkDir = '', [bool]$Replace = $false, [bool]$CloseConnections = $false, [scriptblock]$BeforeRestore, [string]$SharePath = '', [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false)
   $decompRoot = $WorkDir
   if ([string]::IsNullOrWhiteSpace($decompRoot)) { $decompRoot = $env:TEMP }
   $decompDir = Join-Path $decompRoot ('seb-restore-' + [Guid]::NewGuid().ToString('N'))
@@ -5562,7 +5582,7 @@ function Invoke-SebRestoreSteps {
     }
 
     $fullStep = $plan.Steps | Where-Object { $_.Kind -eq 'full' } | Select-Object -First 1
-    $fullFile = Resolve-SebRestoreSource -File $fullStep.File -StagingDir $decompDir -SharePath $SharePath
+    $fullFile = Resolve-SebRestoreSource -File $fullStep.File -StagingDir $decompDir -SharePath $SharePath -Established $Established -AllowUnencryptedSource $AllowUnencryptedSource
     $fullInfo = Get-SebRestoreInspect -Connection $Connection -Path $fullFile
     if (-not $fullInfo.Readable -or @($fullInfo.Files).Count -eq 0) {
       throw ('cannot read the file list for {0}: {1}' -f $fullStep.File, $fullInfo.ReadReason)
@@ -5590,7 +5610,7 @@ function Invoke-SebRestoreSteps {
       $moves = @()
       if ($step.Kind -eq 'full') { $moves = @(Get-SebRestoreMoveClauses -Files $fullInfo.Files -TargetName $RestoreAs -DataDir $DataDir -LogDir $LogDir) }
       $stepSource = $step.File
-      if ($step.Kind -eq 'full') { $stepSource = $fullFile } else { $stepSource = Resolve-SebRestoreSource -File $step.File -StagingDir $decompDir -SharePath $SharePath }
+      if ($step.Kind -eq 'full') { $stepSource = $fullFile } else { $stepSource = Resolve-SebRestoreSource -File $step.File -StagingDir $decompDir -SharePath $SharePath -Established $Established -AllowUnencryptedSource $AllowUnencryptedSource }
       $sql = Get-SebRestoreStepSql -Step $step -RestoreAs $RestoreAs -Replace $Replace -MoveClauses $moves -SourceFile $stepSource
       Invoke-SebSqlNonQuery -Connection $Connection -Sql $sql
     }
@@ -5729,7 +5749,8 @@ function Invoke-SebRestoreTest {
     }
 
     Write-SebLog ('restore test: {0} -> {1}' -f $Database, $name)
-    $cat = @(Get-SebPointCatalogue -Connection $Connection -Root ([string]$Config.SharePath) -HostName $env:COMPUTERNAME -InstanceLabel ([string]$Config.InstanceName) -Database $Database)
+    $established = Test-SebEncryptionEstablished $Config
+    $cat = @(Get-SebPointCatalogue -Connection $Connection -Root ([string]$Config.SharePath) -HostName $env:COMPUTERNAME -InstanceLabel ([string]$Config.InstanceName) -Database $Database -Established $established -AllowUnencrypted $AllowUnencryptedSource)
     $plan = Get-SebLatestRestorePlan -Catalogue $cat
     if ($plan.Error) { throw $plan.Error }
     $result.Steps = @($plan.Steps).Count
@@ -5745,7 +5766,7 @@ function Invoke-SebRestoreTest {
         throw ('SEB_RESTORE_TEST_SPACE the restored copy needs about {0} MB and the staging drive has {1} MB free' -f [long]($need * 1.1 / 1MB), [long]($drive.AvailableFreeSpace / 1MB))
       }
     }
-    [void](Invoke-SebRestoreSteps -Connection $Connection -Steps $plan.Steps -RestoreAs $name -DataDir $workDir -LogDir $workDir -WorkDir $workDir -BeforeRestore $spaceCheck -SharePath ([string]$Config.SharePath))
+    [void](Invoke-SebRestoreSteps -Connection $Connection -Steps $plan.Steps -RestoreAs $name -DataDir $workDir -LogDir $workDir -WorkDir $workDir -BeforeRestore $spaceCheck -SharePath ([string]$Config.SharePath) -Established $established -AllowUnencryptedSource $AllowUnencryptedSource)
 
     Write-SebStage -Database $name -Stage 'checkdb'
     Invoke-SebSqlNonQuery -Connection $Connection -Sql ('DBCC CHECKDB ({0}) WITH NO_INFOMSGS, ALL_ERRORMSGS' -f (Get-SebQuotedName $name))
@@ -6236,7 +6257,7 @@ try {
     $root = [string]$config.SharePath
     $reason = ''
     $sets = @()
-    try { $sets = @(Get-SebRestoreCatalogue -Root $root) }
+    try { $sets = @(Get-SebRestoreCatalogue -Root $root -Established (Test-SebEncryptionEstablished $config) -AllowUnencrypted ([bool]$AllowUnencryptedSource)) }
     catch { $reason = [string]$_.Exception.Message }
     if ($sets.Count -eq 0 -and $reason -eq '') {
       $resolved = Resolve-SebLocalShare -Root $root
@@ -6251,7 +6272,7 @@ try {
     $connection = New-SebSqlConnection -DataSource ([string]$config.DataSource) -WindowsAuth
     $prepared = $null
     try {
-      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreInspect -SharePath ([string]$config.SharePath)
+      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreInspect -SharePath ([string]$config.SharePath) -Established (Test-SebEncryptionEstablished $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
       $inspect = Get-SebRestoreInspect -Connection $connection -Path $prepared.Source
       # Report the file the operator picked, not the temp copy it was read through.
       $inspect['Path'] = $RestoreInspect
@@ -6264,7 +6285,7 @@ try {
     $connection = New-SebSqlConnection -DataSource ([string]$config.DataSource) -WindowsAuth
     $prepared = $null
     try {
-      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreVerify -SharePath ([string]$config.SharePath)
+      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreVerify -SharePath ([string]$config.SharePath) -Established (Test-SebEncryptionEstablished $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
       Write-SebStage -Database '' -Stage 'verifying backup media'
       Invoke-SebSqlNonQuery -Connection $connection -Sql ('RESTORE VERIFYONLY FROM DISK = {0} WITH CHECKSUM' -f (Get-SebSqlLiteral $prepared.Source))
       Write-Host (ConvertTo-Json @{ Ok = $true; Error = '' } -Compress)
@@ -6282,7 +6303,7 @@ try {
     # StagingPath, and a temp folder is not readable by that account by default).
     $prepared = $null
     try {
-      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreFrom -SharePath ([string]$config.SharePath)
+      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreFrom -SharePath ([string]$config.SharePath) -Established (Test-SebEncryptionEstablished $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
       $restoreSource = $prepared.Source
       $info = Get-SebRestoreInspect -Connection $connection -Path $restoreSource
       if (-not $info.Readable) {
@@ -6382,7 +6403,8 @@ try {
       Write-SebJob -Index 1 -Total 1 -Database $RestoreAs
       Invoke-SebRestoreToPoint -Connection $connection -Root $config.SharePath -HostName $env:COMPUTERNAME -InstanceLabel $chosen.InstanceName `
         -Database $Database -RestoreAs $RestoreAs -StopAt $StopAt -DataDir $dataDir -LogDir $logDir `
-        -Replace:([bool]$RestoreReplace) -CloseConnections:([bool]$RestoreCloseConnections)
+        -Replace:([bool]$RestoreReplace) -CloseConnections:([bool]$RestoreCloseConnections) `
+        -Established (Test-SebEncryptionEstablished $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
 
       Write-SebLog ('point-in-time restore finished: {0} -> {1} @ {2}' -f $Database, $RestoreAs, $StopAt)
       Write-Host (ConvertTo-Json @{ Ok = $true; Database = $RestoreAs; Check = 'not verified by the engine - run DBCC CHECKDB separately' } -Compress)
