@@ -746,6 +746,32 @@ function Unprotect-SebSecureString {
 $script:SebEncMagic = 'SEBENC01'
 $script:SebEncHeaderLength = 40   # magic 8 + key id 16 + IV 16
 
+# The platform floor. Two members the encryption stands on first shipped in .NET Framework
+# 4.7.2: CryptoStream's leaveOpen constructor (Protect-/Unprotect-SebFile) and
+# Rfc2898DeriveBytes' HashAlgorithmName constructor (Get-SebPassphraseKek). The rest of this
+# tool needs only 4.x, so a host can run all of it and still lack them - and the first sign
+# would be a constructor-not-found error in the middle of a restore, after the key was typed. Every
+# path that touches encryption therefore asks Assert-SebDotNet first; a host that never turns
+# encryption on is never asked. 461808 is the lowest Release 4.7.2 writes to NDP\v4\Full (461814 on some OS builds; the -ge test admits both).
+$script:SebMinDotNetRelease = 461808
+
+# The Release DWORD under NDP\v4\Full, or $null when the key or the value is not there.
+function Get-SebDotNetRelease {
+  try { return (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -Name 'Release' -ErrorAction Stop).Release }
+  catch { return $null }
+}
+
+# The reader is injected so the suite can put a host on either side of the floor.
+function Assert-SebDotNet {
+  param([scriptblock]$ReleaseReader)
+  if (-not $ReleaseReader) { $ReleaseReader = { Get-SebDotNetRelease } }
+  $release = & $ReleaseReader
+  if ($null -ne $release -and [int]$release -ge $script:SebMinDotNetRelease) { return }
+  $found = 'none'
+  if ($null -ne $release) { $found = [string]$release }
+  throw ('encryption needs .NET Framework 4.7.2 or later (found Release={0}); install it before setting up or restoring encrypted backups' -f $found)
+}
+
 # The first 8 bytes of SHA-256 of the key, in hex: names a key in every file header, so
 # the right one is found in the keyring instead of guessed.
 function Get-SebKeyId {
@@ -913,8 +939,17 @@ function ConvertFrom-SebRecoveryKey {
   return , $b
 }
 
+# The most PBKDF2 rounds an escrow may ask for; new escrows use 600,000. The count is read back from a
+# file on the share, so it is untrusted: Open-SebEscrow refuses anything above this BEFORE deriving.
+$script:SebEscrowMaxIterations = 10000000
+
+# -NormalizeNfc: one visible passphrase can be typed as different code points (an accented letter as one
+# character, or as a base letter plus a combining mark) and those derive different keys. Version 2
+# escrows normalize to FormC before deriving; Version 1 escrows were derived as typed, so they are
+# opened without it.
 function Get-SebPassphraseKek {
-  param([string]$Passphrase, [byte[]]$Salt, [int]$Iterations)
+  param([string]$Passphrase, [byte[]]$Salt, [int]$Iterations, [switch]$NormalizeNfc)
+  if ($NormalizeNfc) { $Passphrase = $Passphrase.Normalize([System.Text.NormalizationForm]::FormC) }
   $kdf = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($Passphrase, $Salt, $Iterations, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
   try { return , $kdf.GetBytes(32) } finally { $kdf.Dispose() }
 }
@@ -926,22 +961,101 @@ function Get-SebRecoveryKek {
   return , (Get-SebSubKey -Master $RecoveryKey -Label 'seb-recovery-kek-v1')
 }
 
+# The passphrases attackers try first. One of these is a match when it is the WHOLE passphrase, with or
+# without digits and separators (- _ . and space) before and after it ('Password1234', '2024-backup'), and
+# in its usual symbol disguise (below) - never when it is merely a part of a longer one:
+# 'my-nightly-backup-vault-7xQ' is a good passphrase. Lower case; matched without regard to case.
+$script:SebPassphraseBlocklist = @(
+  'password', 'passw0rd', 'qwerty', 'letmein', 'admin', 'welcome', 'iloveyou', 'changeme', '123456', 'abc123',
+  'sqlserver', 'sqlexpress', 'backup', 'database'
+)
+
+# The symbols that stand in for a letter in the usual disguises of a common password: p@ssword, pa$$word,
+# adm!n. They are folded to that letter before the blocklist match, so a disguised base is the same
+# password. Digits (0 for o, 3 for e, ...) are deliberately NOT folded: the blocklist already carries the
+# digit forms that matter (passw0rd, 123456, abc123), a digit at either end is ignored anyway, and folding
+# every digit as well would only risk refusing a passphrase that merely contains one.
+$script:SebPassphraseSymbolFold = @(@('@', 'a'), @('$', 's'), @('!', 'i'))
+
+# True when every character is the next one up - or every one the next one down - in the digits 0-9 or in
+# the letters a-z (case ignored), wrapping at the end: 9 then 0, z then a. So 123456789012, which runs on
+# past 9 to 0, 1, 2, is a run just as abcdefghijkl is.
+function Test-SebCharacterRun {
+  param([string]$Text)
+  $lower = $Text.ToLowerInvariant()
+  foreach ($alphabet in @('0123456789', 'abcdefghijklmnopqrstuvwxyz')) {
+    $n = $alphabet.Length
+    $at = New-Object System.Collections.Generic.List[int]
+    foreach ($c in $lower.ToCharArray()) {
+      $i = $alphabet.IndexOf($c)
+      if ($i -lt 0) { break }
+      $at.Add($i)
+    }
+    if ($at.Count -ne $lower.Length -or $at.Count -lt 2) { continue }
+    $up = $true; $down = $true
+    for ($k = 1; $k -lt $at.Count; $k++) {
+      $step = ($at[$k] - $at[$k - 1] + $n) % $n
+      if ($step -ne 1) { $up = $false }
+      if ($step -ne ($n - 1)) { $down = $false }
+    }
+    if ($up -or $down) { return $true }
+  }
+  return $false
+}
+
+# Refuses the passphrases that are guessed first; it asks for no mix of character classes, which only
+# breeds 'Password1!'. Every rule is measured on the NFC form, because that is what the key derivation
+# hashes (a Version 2 escrow normalizes before deriving): a letter typed as a base plus a combining mark is
+# two UTF-16 units but one character once composed, and the gate must count what the derivation sees.
+#   - at least 12 characters, and at least 6 different ones (so one character repeated is refused too);
+#   - not a straight run that covers the whole passphrase (Test-SebCharacterRun);
+#   - not a blocklisted base: digits and separators around it are ignored, and a symbol standing in for
+#     a letter (@ $ !) counts as that letter (the two lists above);
+#   - not dominated by the host name or the instance name: one of them, counted in all its occurrences,
+#     making up MORE THAN HALF of the passphrase. Both are in the share's folder names and in the escrow
+#     itself, so anyone who can read the share has them. A name that is merely a part of a longer
+#     passphrase is no reason to refuse it.
+# A refusal says which rule fired and never repeats the passphrase.
 function Test-SebPassphrase {
-  param([string]$Passphrase)
-  if ([string]::IsNullOrEmpty($Passphrase) -or $Passphrase.Length -lt 12) { throw 'the passphrase must be at least 12 characters - it is all that protects the key copy on the share' }
+  param([string]$Passphrase, [string]$HostName = '', [string]$InstanceLabel = '')
+  $text = ''
+  if (-not [string]::IsNullOrEmpty($Passphrase)) {
+    try { $text = $Passphrase.Normalize([System.Text.NormalizationForm]::FormC) }
+    catch { throw 'the passphrase contains a character that is not valid text (half of a surrogate pair) - retype it' }
+  }
+  if ($text.Length -lt 12) { throw 'the passphrase must be at least 12 characters - it is all that protects the key copy on the share' }
+  $seen = New-Object 'System.Collections.Generic.HashSet[char]'
+  foreach ($c in $text.ToCharArray()) { [void]$seen.Add($c) }
+  if ($seen.Count -lt 6) { throw 'the passphrase repeats too few different characters - it needs at least 6 different ones (a few unrelated words strung together is easy to remember and hard to guess)' }
+  if (Test-SebCharacterRun $text) { throw 'the passphrase is a straight run of consecutive characters (like 123456 or abcdef), which is among the first things anyone tries - use a few unrelated words instead' }
+  $lower = $text.ToLowerInvariant()
+  # The blocklist is matched on the symbol-folded form, built from the NFC text like every other rule. It
+  # differs from $lower only where a symbol stood in for a letter and no list entry holds a symbol, so it
+  # matches everything the plain form would, and the host screen below keeps the form as typed.
+  $folded = $lower
+  foreach ($pair in $script:SebPassphraseSymbolFold) { $folded = $folded.Replace($pair[0], $pair[1]) }
+  $common = ($script:SebPassphraseBlocklist | ForEach-Object { [regex]::Escape($_) }) -join '|'
+  if ($folded -match ('^[0-9 ._-]*(?:' + $common + ')[0-9 ._-]*$')) { throw 'the passphrase is a very common password - digits or separators around it, or @ $ ! standing in for letters, do not change that - use a few unrelated words instead' }
+  foreach ($context in @(@('host name', $HostName), @('instance name', $InstanceLabel))) {
+    $name = ([string]$context[1]).Trim().ToLowerInvariant()
+    if ($name -eq '') { continue }   # an empty needle is an error to String.Replace, and screens nothing
+    $covered = $lower.Length - $lower.Replace($name, '').Length
+    if ($covered * 2 -gt $lower.Length) { throw ('the passphrase is mostly the {0}, which anyone who can read the share can also see - use something that does not lean on it' -f $context[0]) }
+  }
 }
 
 # The escrow: the data key wrapped twice, by the passphrase and by the recovery key. It
 # holds nothing usable without one of them.
 function New-SebEscrow {
   param([byte[]]$DataKey, [string]$Passphrase, [byte[]]$RecoveryKey, [int]$Iterations = 600000, [string]$HostName = $env:COMPUTERNAME, [string]$InstanceLabel = '')
-  Test-SebPassphrase $Passphrase
+  Test-SebPassphrase $Passphrase -HostName $HostName -InstanceLabel $InstanceLabel
   $salt = New-SebRandomBytes 16
-  $pk = Get-SebPassphraseKek -Passphrase $Passphrase -Salt $salt -Iterations $Iterations
+  $pk = Get-SebPassphraseKek -Passphrase $Passphrase -Salt $salt -Iterations $Iterations -NormalizeNfc
   $rk = Get-SebRecoveryKek -RecoveryKey $RecoveryKey
   try {
     return [pscustomobject]@{
-      Version = 1; KeyId = (Get-SebKeyId $DataKey); Kdf = 'PBKDF2-SHA256'; Iterations = $Iterations
+      # Version 2: the passphrase was normalized (NFC) before it was stretched. Version 1 used it as typed.
+      Version = 2; KeyId = (Get-SebKeyId $DataKey); Kdf = 'PBKDF2-SHA256'; Iterations = $Iterations
       Salt = [Convert]::ToBase64String($salt)
       PassphraseWrapped = (Protect-SebBytes -Plain $DataKey -Master $pk)
       RecoveryWrapped = (Protect-SebBytes -Plain $DataKey -Master $rk)
@@ -959,7 +1073,19 @@ function Open-SebEscrow {
   $kek = $null
   $blob = ''
   if ($RecoveryKey -ne '') { $kek = Get-SebRecoveryKek -RecoveryKey (ConvertFrom-SebRecoveryKey $RecoveryKey); $blob = [string]$Escrow.RecoveryWrapped }
-  elseif ($Passphrase -ne '') { $kek = Get-SebPassphraseKek -Passphrase $Passphrase -Salt ([Convert]::FromBase64String([string]$Escrow.Salt)) -Iterations ([int]$Escrow.Iterations); $blob = [string]$Escrow.PassphraseWrapped }
+  elseif ($Passphrase -ne '') {
+    # The escrow is read back from the share, so its iteration count is untrusted: a tampered 2^31-1 would
+    # keep the derivation busy for hours (a denial of service - a wrong key still fails the HMAC). Refused
+    # here, BEFORE anything is derived. Only this branch uses the count; the recovery key does not, so a
+    # damaged count cannot lock that out.
+    if ([double]$Escrow.Iterations -gt $script:SebEscrowMaxIterations) {
+      throw ('escrow iteration count {0} is outside the accepted range (max {1}) - it may be corrupt or tampered' -f $Escrow.Iterations, $script:SebEscrowMaxIterations)
+    }
+    # Version 1 derived from the passphrase exactly as typed; Version 2 and later normalize it first.
+    $normalize = ($null -ne $Escrow.Version -and [int]$Escrow.Version -ge 2)
+    $kek = Get-SebPassphraseKek -Passphrase $Passphrase -Salt ([Convert]::FromBase64String([string]$Escrow.Salt)) -Iterations ([int]$Escrow.Iterations) -NormalizeNfc:$normalize
+    $blob = [string]$Escrow.PassphraseWrapped
+  }
   else { throw 'give the passphrase or the recovery key' }
   try {
     try { $key = [byte[]](Unprotect-SebBytes -Blob $blob -Master $kek) }
@@ -994,6 +1120,17 @@ function Get-SebEscrowName { param([string]$KeyId) return ('encryption-key-{0}.j
 function Get-SebEscrowShareDir {
   param($Config)
   return (Join-Path (Join-Path ([string]$Config.SharePath) (Get-SebSafeName $env:COMPUTERNAME)) (Get-SebSafeName ([string]$Config.InstanceName)))
+}
+
+# Write an escrow into this server's config folder and lock it to SYSTEM + Administrators, as the
+# keyring beside it is. Only this LOCAL copy: the one Sync-SebEscrowToShare puts on the share is meant
+# to be readable there (a rebuilt server finds it that way), so it never comes through here. The lock is
+# a replaceable scriptblock so the suite can observe that it is applied, and when.
+function Write-SebEscrowFile {
+  param([object]$Escrow, [string]$Path, [scriptblock]$AclSetter)
+  if (-not $AclSetter) { $AclSetter = { param($p) Set-SebSecretAcl $p } }
+  Set-Content -LiteralPath $Path -Value ($Escrow | ConvertTo-Json) -Encoding ASCII
+  & $AclSetter $Path
 }
 
 # Put every local escrow on the share, beside the backups it unlocks, if it is missing or
@@ -2997,6 +3134,9 @@ function Resolve-SebRestoreSource {
   $current = $File
   if ($current -like '*.enc') {
     # Decrypt (verify first) into the SQL-readable folder, then carry on with what was inside.
+    # Ask the platform first: below .NET 4.7.2 the decrypt dies with a constructor-not-found error, and
+    # the operator of the host being rebuilt should hear why before any key is read.
+    Assert-SebDotNet
     if ($null -eq $Keyring) {
       try { $Keyring = Read-SebKeyring }
       catch { throw ('{0} is encrypted, and the keys are readable only by administrators - run this from an elevated console' -f (Split-Path -Leaf $File)) }
@@ -3561,6 +3701,7 @@ function Invoke-SebPass {
   $encryptKey = $null
   $escrowOnShare = $true
   if ($encrypt) {
+    Assert-SebDotNet
     $encryptKey = Get-SebActiveEncryptionKey -Config $Config
     # The escrow is how a rebuilt server gets these backups back; keep it beside them.
     $escrowOnShare = Sync-SebEscrowToShare -Config $Config
@@ -6247,6 +6388,7 @@ try {
     Write-Host (ConvertTo-Json @{ Ok = $true; Fetched = $n; Destination = $Destination } -Compress)
   }
   elseif ($SetupEncryption) {
+    Assert-SebDotNet   # -RotateKey is a modifier of this mode; either way a key is made, so ask first
     Assert-SebElevated -Mode 'SetupEncryption'
     $config = Read-SebConfig
     $existingId = ''
@@ -6268,7 +6410,7 @@ try {
       $again = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($p2))
       if ($passphrase -cne $again) { throw 'the two passphrases differ - nothing was changed' }
     }
-    Test-SebPassphrase $passphrase
+    Test-SebPassphrase $passphrase -HostName $env:COMPUTERNAME -InstanceLabel ([string]$config.InstanceName)
     $dataKey = New-SebRandomBytes 32
     $recovery = New-SebRandomBytes 32
     $escrow = New-SebEscrow -DataKey $dataKey -Passphrase $passphrase -RecoveryKey $recovery -InstanceLabel ([string]$config.InstanceName)
@@ -6277,7 +6419,7 @@ try {
     try { $ring = Read-SebKeyring } catch { throw ('the existing keyring cannot be read, so a new key would orphan the old ones: {0}' -f $_.Exception.Message) }
     $ring[$keyId] = $dataKey
     Write-SebKeyring -Keyring $ring
-    Set-Content -LiteralPath (Join-Path $script:SebConfigDir (Get-SebEscrowName $keyId)) -Value ($escrow | ConvertTo-Json) -Encoding ASCII
+    Write-SebEscrowFile -Escrow $escrow -Path (Join-Path $script:SebConfigDir (Get-SebEscrowName $keyId))
     Add-Member -InputObject $config -MemberType NoteProperty -Name 'ActiveKeyId' -Value $keyId -Force
     Add-Member -InputObject $config -MemberType NoteProperty -Name 'EncryptBackups' -Value $true -Force
     Write-SebConfig -Config $config
@@ -6297,6 +6439,7 @@ try {
     [System.Array]::Clear($dataKey, 0, $dataKey.Length); [System.Array]::Clear($recovery, 0, $recovery.Length)
   }
   elseif ($ImportEncryptionKey) {
+    Assert-SebDotNet
     Assert-SebElevated -Mode 'ImportEncryptionKey'
     $files = @()
     if (-not [string]::IsNullOrWhiteSpace($EncryptionKeyFile)) { $files = @(Get-Item -LiteralPath $EncryptionKeyFile) }
@@ -6327,8 +6470,11 @@ try {
         $key = Open-SebEscrowEither -Escrow $escrow -Passphrase $passphrase -RecoveryKey $recoveryText
         $ring[[string]$escrow.KeyId] = $key
         $imported += [string]$escrow.KeyId
-        # Keep the escrow locally too, so this server re-publishes it like one it made.
-        Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $script:SebConfigDir (Get-SebEscrowName ([string]$escrow.KeyId))) -Force
+        # Keep the escrow locally too, so this server re-publishes it like one it made - and locked down
+        # like the one -SetupEncryption writes. It is the copy that is locked, never the one it came from.
+        $localEscrow = Join-Path $script:SebConfigDir (Get-SebEscrowName ([string]$escrow.KeyId))
+        Copy-Item -LiteralPath $f.FullName -Destination $localEscrow -Force
+        Set-SebSecretAcl $localEscrow
       }
       catch { $failed += ('{0}: {1}' -f $f.Name, $_.Exception.Message) }
     }
@@ -6512,7 +6658,7 @@ try {
     if ($config.PSObject.Properties['CompressBackups']) { $compress = [bool]$config.CompressBackups }
     $encrypt = ($config.PSObject.Properties['EncryptBackups'] -and [bool]$config.EncryptBackups)
     $encryptKey = $null
-    if ($encrypt) { $encryptKey = Get-SebActiveEncryptionKey -Config $config }
+    if ($encrypt) { Assert-SebDotNet; $encryptKey = Get-SebActiveEncryptionKey -Config $config }
 
     $password = $null
     $connection = $null

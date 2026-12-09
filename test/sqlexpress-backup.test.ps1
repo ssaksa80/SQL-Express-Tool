@@ -2146,6 +2146,36 @@ finally { Stop-FakeS3 $nolock; Remove-Item -LiteralPath $offRoot -Recurse -Force
 $encRoot = Join-Path $env:TEMP ('seb-enc-' + [Guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $encRoot -Force)
 try {
+  # ---- ENC-0. the .NET Framework 4.7.2 preflight -------------------------------------------
+  # CryptoStream's leaveOpen constructor (the file cipher) and Rfc2898DeriveBytes' HashAlgorithmName
+  # constructor (the passphrase KDF) first shipped in .NET Framework 4.7.2, Release 461808, while
+  # the rest of the tool needs only 4.x. A recovery host older than that has to hear so before it
+  # imports a key - not as a constructor-not-found error halfway through a restore.
+  $threw = $false; try { Assert-SebDotNet -ReleaseReader { 400000 } } catch { $threw = $true }
+  Assert $threw 'preflight rejects .NET below 4.7.2 (Release 400000)'
+  $threw = $false; try { Assert-SebDotNet -ReleaseReader { $null } } catch { $threw = $true }
+  Assert $threw 'preflight rejects a missing .NET Release key'
+  $ok = $true; try { Assert-SebDotNet -ReleaseReader { 461808 } } catch { $ok = $false }
+  Assert $ok 'preflight passes at exactly 4.7.2 (Release 461808)'
+  # The two $threw rejections above are weak on their own: any undefined command throws too,
+  # so a bare it-threw check cannot tell the real preflight from a typo. These read the message,
+  # which only the real preflight produces, and pin the floor from both sides of 461808.
+  $msg = ''; try { Assert-SebDotNet -ReleaseReader { 400000 } } catch { $msg = $_.Exception.Message }
+  Assert ($msg -like '*.NET Framework 4.7.2 or later*' -and $msg -like '*Release=400000*') "a refusal names what is needed and the Release it found ($msg)"
+  $msg = ''; try { Assert-SebDotNet -ReleaseReader { $null } } catch { $msg = $_.Exception.Message }
+  Assert ($msg -like '*.NET Framework 4.7.2 or later*' -and $msg -like '*Release=none*') "and a host with no Release key at all is reported as none ($msg)"
+  $msg = ''; try { Assert-SebDotNet -ReleaseReader { 461807 } } catch { $msg = $_.Exception.Message }
+  Assert ($msg -like '*Release=461807*') 'one Release short of 4.7.2 (461807) is still refused'
+  $ok = $true; try { Assert-SebDotNet -ReleaseReader { 533509 } } catch { $ok = $false }
+  Assert $ok 'a newer .NET Framework passes too (4.8.1, Release 533509)'
+  # The real read must be exactly what the registry holds - a mistyped key would read as "no .NET"
+  # and refuse every host - and with no reader given, this host's own value decides.
+  $direct = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -Name 'Release' -ErrorAction SilentlyContinue).Release
+  Assert ((Get-SebDotNetRelease) -eq $direct) "the default reader gives the registry's NDP\v4\Full Release ($direct)"
+  $msg = ''; try { Assert-SebDotNet } catch { $msg = $_.Exception.Message }
+  if ($null -ne $direct -and $direct -ge 461808) { Assert ($msg -eq '') "with no reader given, this host (Release $direct) passes" }
+  else { Assert ($msg -like '*4.7.2*') "with no reader given, this host (Release $direct) is refused" }
+
   # ---- ENC-1. the file format: round trip, and nothing tampered gets through -----------
   $dek = New-SebRandomBytes 32
   $ring = @{ (Get-SebKeyId $dek) = $dek }
@@ -2238,6 +2268,284 @@ try {
   $msg = ''; try { [void](Open-SebEscrowEither -Escrow $escJson -RecoveryKey (Format-SebRecoveryKey (New-SebRandomBytes 32)) -Passphrase 'the wrong passphrase') } catch { $msg = $_.Exception.Message }
   Assert ($msg -like '*does not open*') 'a wrong recovery key and a wrong passphrase together are still refused'
 
+  # ---- ENC-2c. escrow hardening: Version 2, the iteration ceiling, NFC passphrases -----------
+  Assert ($big.Version -eq 2) 'a new escrow is Version 2'
+
+  # The escrow is read back from the share, so how many PBKDF2 rounds to run is untrusted input: a
+  # tampered 2^31-1 would keep the derivation busy for hours (a denial of service, never a way in - a
+  # wrong key still fails the HMAC). The refusal has to come BEFORE any derivation, which the real
+  # derivation cannot show, so it is stood in for and counted. That also turns a regression into an
+  # immediate failure instead of an hours-long hang of this suite.
+  $kdfSeen = New-Object System.Collections.ArrayList
+  $kdfReal = ${function:Get-SebPassphraseKek}
+  try {
+    ${function:Get-SebPassphraseKek} = { param([string]$Passphrase, [byte[]]$Salt, [int]$Iterations, [switch]$NormalizeNfc) [void]$kdfSeen.Add($Iterations); , (New-Object byte[] 32) }
+    $tampered = $big.PSObject.Copy(); $tampered.Iterations = 2147483647
+    $msg = ''; try { [void](Open-SebEscrow -Escrow $tampered -Passphrase 'a long enough passphrase') } catch { $msg = $_.Exception.Message }
+    Assert ($msg -match 'range|iteration') 'an escrow with 2^31-1 iterations is rejected, not derived'
+    Assert ($msg -ceq 'escrow iteration count 2147483647 is outside the accepted range (max 10000000) - it may be corrupt or tampered') "  with a message that names the count and the limit ($msg)"
+    Assert ($kdfSeen.Count -eq 0) '  and nothing was derived first'
+    $kdfSeen.Clear(); $tampered.Iterations = 10000001
+    $msg = ''; try { [void](Open-SebEscrow -Escrow $tampered -Passphrase 'a long enough passphrase') } catch { $msg = $_.Exception.Message }
+    Assert ($msg -like '*iteration count 10000001 is outside the accepted range*' -and $kdfSeen.Count -eq 0) 'one round over the ceiling (10,000,001) is rejected too'
+    $kdfSeen.Clear(); $tampered.Iterations = 10000000
+    $msg = ''; try { [void](Open-SebEscrow -Escrow $tampered -Passphrase 'a long enough passphrase') } catch { $msg = $_.Exception.Message }
+    Assert ($kdfSeen.Count -eq 1 -and $kdfSeen[0] -eq 10000000 -and $msg -like '*does not open*') 'and exactly the ceiling (10,000,000) is let through to the derivation'
+  }
+  finally { ${function:Get-SebPassphraseKek} = $kdfReal }
+  $tampered.Iterations = 2147483647
+  Assert ((Get-SebKeyId (Open-SebEscrow -Escrow $tampered -RecoveryKey $rkText)) -eq (Get-SebKeyId $dek)) 'a damaged iteration count does not lock out the recovery key, which never uses it'
+
+  # The same visible passphrase can reach the escrow as different code points: an accented letter as one
+  # character, or as a base letter plus a combining mark (what some keyboards and input methods send).
+  # They look alike and derive different keys, so a passphrase that worked when it was set could fail on
+  # the rebuilt server. Version 2 normalizes to FormC before deriving; Version 1 never did and must keep
+  # opening exactly as it was written.
+  $nfc = [string]([char]0x00E9 + '-key-passphrase')
+  $nfd = $nfc.Normalize([System.Text.NormalizationForm]::FormD)
+  # -eq cannot tell these apart (PowerShell compares strings culture-sensitively and calls the two
+  # spellings equal), so the precondition is checked ordinally: without it the tests below could pass
+  # on two identical strings.
+  Assert (-not [string]::Equals($nfc, $nfd, [System.StringComparison]::Ordinal) -and $nfc.Length -eq 16 -and $nfd.Length -eq 17) 'the two spellings of the test passphrase are different code points'
+  $nfSalt = New-SebRandomBytes 16
+  $kComposed = Get-SebPassphraseKek -Passphrase $nfc -Salt $nfSalt -Iterations 1000
+  $kAsTyped = Get-SebPassphraseKek -Passphrase $nfd -Salt $nfSalt -Iterations 1000
+  $kNormalized = Get-SebPassphraseKek -Passphrase $nfd -Salt $nfSalt -Iterations 1000 -NormalizeNfc
+  Assert ([Convert]::ToBase64String($kAsTyped) -cne [Convert]::ToBase64String($kComposed)) 'derived as typed, the two spellings give different keys'
+  Assert ([Convert]::ToBase64String($kNormalized) -ceq [Convert]::ToBase64String($kComposed)) '-NormalizeNfc makes the decomposed spelling derive the composed one''s key'
+  # Canonical composition only (FormC), not compatibility folding (FormKC): the fi ligature stays itself.
+  $ligature = [string][char]0xFB01 + '-key-passphrase'
+  Assert ([Convert]::ToBase64String((Get-SebPassphraseKek -Passphrase $ligature -Salt $nfSalt -Iterations 1000 -NormalizeNfc)) -ceq [Convert]::ToBase64String((Get-SebPassphraseKek -Passphrase $ligature -Salt $nfSalt -Iterations 1000))) '  and it is composition only: a compatibility character such as the fi ligature is left as it is'
+  $escNfc = New-SebEscrow -DataKey $dek -Passphrase $nfc -RecoveryKey $rk
+  Assert ((Get-SebKeyId (Open-SebEscrow -Escrow $escNfc -Passphrase $nfd)) -eq (Get-SebKeyId $dek)) 'an NFD-typed passphrase opens an NFC Version 2 escrow'
+  $escNfd = New-SebEscrow -DataKey $dek -Passphrase $nfd -RecoveryKey $rk -Iterations 2000
+  Assert ((Get-SebKeyId (Open-SebEscrow -Escrow $escNfd -Passphrase $nfc)) -eq (Get-SebKeyId $dek)) 'and an NFC-typed one opens an escrow made from the NFD spelling (new escrows normalize too)'
+
+  # A Version 1 escrow exactly as the shipped code wrote it - frozen here rather than rebuilt with the code
+  # under test, so it cannot drift along with it. Its passphrase was typed in the decomposed spelling and
+  # derived as typed.
+  $escV1 = [pscustomobject]@{
+    Version = 1; KeyId = '4fbe554e4e2a931a'; Kdf = 'PBKDF2-SHA256'; Iterations = 2000
+    Salt = 'PIRzjK4NHMevIltJwe9GrA=='
+    PassphraseWrapped = 'AfmphAPNsxTgGDRtJmF2li+XNO9woC7lPSDIvJv1X/b9AFOhQD9fLPhDDekFn3eG2QxZbQZyvjS8F1VSMYXlPQE+HDcLZTrgZX+ywPj4/rY+ouIBdMrvIm1A5MBdVoZehA=='
+    RecoveryWrapped = 'AYQxT0bsxOfbaGbuupbbK0FsaqLIXRNawGrf9bPQbuURcsF6Y7fXKPEvLWejqjr8gl5xDrg4F1USsjKXFnH0Qbxja34geGshx9kSVWBG0Oe8IkAErFbRweUa5NnZO5pwrw=='
+    CreatedUtc = '2026-10-31T11:48:00.5949514Z'; Host = 'LEGACYHOST'; Instance = 'SQLEXPRESS'
+  }
+  Assert ((Get-SebKeyId (Open-SebEscrow -Escrow $escV1 -Passphrase $nfd)) -eq '4fbe554e4e2a931a') 'a Version 1 escrow still opens with its passphrase exactly as it was typed'
+  $escNoVersion = $escV1 | Select-Object -Property * -ExcludeProperty Version
+  Assert ((Get-SebKeyId (Open-SebEscrow -Escrow $escNoVersion -Passphrase $nfd)) -eq '4fbe554e4e2a931a') '  and so does one with no Version at all: only Version 2 and later is normalized'
+  $msg = ''; try { [void](Open-SebEscrow -Escrow $escV1 -Passphrase $nfc) } catch { $msg = $_.Exception.Message }
+  Assert ($msg -like '*does not open*') '  and is not normalized: the composed spelling of that passphrase does not open it'
+
+  # ---- ENC-2b. the escrow kept on this server is locked down like the keyring beside it --------
+  # Only the LOCAL copy. The copy on the share is meant to be readable there - that is how a rebuilt
+  # server finds it - so it is never routed through here.
+  $aclSeen = New-Object System.Collections.ArrayList
+  $aclSpy = { param($p) [void]$aclSeen.Add([pscustomobject]@{ Path = $p; Existed = (Test-Path -LiteralPath $p) }) }
+  $dekLocal = New-SebRandomBytes 32
+  $escLocal = New-SebEscrow -DataKey $dekLocal -Passphrase 'a long enough passphrase' -RecoveryKey (New-SebRandomBytes 32) -Iterations 2000
+  $escPath = "$encRoot\encryption-key-test.json"
+  Write-SebEscrowFile -Escrow $escLocal -Path $escPath -AclSetter $aclSpy
+  Assert (Test-Path $escPath) 'the escrow file is written'
+  Assert (@($aclSeen | Where-Object { $_.Path -eq $escPath }).Count -eq 1) 'the local escrow file is ACL-restricted on write'
+  Assert ($aclSeen.Count -eq 1 -and $aclSeen[0].Existed) '  exactly once, and only after the file exists'
+  $escRead = Get-Content -LiteralPath $escPath -Raw | ConvertFrom-Json
+  Assert ((Get-SebKeyId (Open-SebEscrow -Escrow $escRead -Passphrase 'a long enough passphrase')) -eq (Get-SebKeyId $dekLocal)) 'what was written is the whole escrow: read back, it opens'
+  $escBytes = [IO.File]::ReadAllBytes($escPath)
+  Assert ($escBytes[0] -eq 0x7B -and @($escBytes | Where-Object { $_ -gt 127 }).Count -eq 0) '  as plain ASCII JSON with no byte-order mark'
+
+  # With no setter - which is how the handlers call it - the real ACL goes on. Checked as the sealed-key
+  # ACL is in section 9: on a file this user made, which needs no elevation.
+  $escRealPath = "$encRoot\encryption-key-real.json"
+  Write-SebEscrowFile -Escrow $escLocal -Path $escRealPath
+  $escAcl = Get-Acl -LiteralPath $escRealPath
+  $escIds = @($escAcl.Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.NTAccount]).Value } | Sort-Object -Unique)
+  & icacls.exe $escRealPath /reset | Out-Null   # drop the SYSTEM/Administrators DACL so the non-elevated cleanup below can delete it
+  Assert ($escAcl.AreAccessRulesProtected -and $escIds.Count -eq 2 -and ($escIds -contains 'NT AUTHORITY\SYSTEM') -and ($escIds -contains 'BUILTIN\Administrators')) "by default the escrow file is left to SYSTEM and Administrators only, nothing inherited ($($escIds -join ', '))"
+
+  # The handlers run only as a whole elevated script, which a unit suite cannot do, so the wiring is pinned
+  # structurally (as ENC-6 does for the preflight): the lock is worth nothing if a handler writes or copies
+  # the escrow some other way. Commands are read from the syntax tree, so a comment cannot satisfy or break it.
+  $wiAst = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$null)
+  $wiIsCommand = { param($n) $n -is [System.Management.Automation.Language.CommandAst] }
+  $wiClauses = @($wiAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] }, $true) | ForEach-Object { $_.Clauses })
+  $wiHandler = {
+    param($flag)
+    $clause = $wiClauses | Where-Object { $_.Item1.Extent.Text -eq ('$' + $flag) } | Select-Object -First 1
+    if ($null -eq $clause) { return @() }
+    return @($clause.Item2.FindAll($wiIsCommand, $true))
+  }
+  $wiSetup = @(& $wiHandler 'SetupEncryption')
+  Assert (@($wiSetup | Where-Object { $_.GetCommandName() -eq 'Write-SebEscrowFile' }).Count -eq 1) '-SetupEncryption writes the escrow through Write-SebEscrowFile'
+  $wiImport = @(& $wiHandler 'ImportEncryptionKey')
+  $wiCopy = @($wiImport | Where-Object { $_.GetCommandName() -eq 'Copy-Item' })
+  $wiLock = @($wiImport | Where-Object { $_.GetCommandName() -eq 'Set-SebSecretAcl' })
+  Assert ($wiCopy.Count -eq 1 -and $wiLock.Count -eq 1 -and $wiLock[0].Extent.StartOffset -gt $wiCopy[0].Extent.StartOffset) '-ImportEncryptionKey locks the escrow down after it copies it in'
+  # What it locks must be the copy it made, not the file it read from (that one is on the share).
+  $wiDest = ''
+  if ($wiCopy.Count -eq 1) {
+    $wiEls = @($wiCopy[0].CommandElements)
+    for ($wiI = 0; $wiI -lt $wiEls.Count - 1; $wiI++) {
+      if ($wiEls[$wiI] -is [System.Management.Automation.Language.CommandParameterAst] -and $wiEls[$wiI].ParameterName -eq 'Destination') { $wiDest = $wiEls[$wiI + 1].Extent.Text }
+    }
+  }
+  Assert ($wiDest -ne '' -and $wiLock.Count -eq 1 -and $wiLock[0].CommandElements.Count -eq 2 -and $wiLock[0].CommandElements[1].Extent.Text -ceq $wiDest) '  and what it locks is the destination of that copy, not its source'
+  $wiSync = $wiAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Sync-SebEscrowToShare' }, $true)
+  $wiSyncCmds = @()
+  if ($null -ne $wiSync) { $wiSyncCmds = @($wiSync.FindAll($wiIsCommand, $true) | ForEach-Object { $_.GetCommandName() }) }
+  Assert (($wiSyncCmds -contains 'Copy-Item') -and -not ($wiSyncCmds -contains 'Set-SebSecretAcl') -and -not ($wiSyncCmds -contains 'Write-SebEscrowFile')) 'the copy put on the share is not locked down: a rebuilt server has to be able to read it there'
+
+  # ---- ENC-2c. passphrase strength: refuse what is guessed first, mandate no composition ------------
+  # NIST-800-63B flavoured: screen out the passphrases attackers try first and require nothing about
+  # character classes (a mandate only breeds 'Password1!'). Each refusal below is built to trip ONE rule:
+  # every input is 12 or more characters, so the length floor is never what refuses it. The message names
+  # the rule that did, so a rule that stops firing cannot hide behind another that still does. A bare
+  # "it threw" would prove nothing here: any other rule, or any unrelated error, satisfies it.
+  $pwVerdict = {
+    param([string]$p, [hashtable]$ctx = @{})
+    $m = ''
+    try { Test-SebPassphrase $p @ctx } catch { $m = $_.Exception.Message }
+    $m
+  }
+  $pwDistinct = { param([string]$s) $h = New-Object 'System.Collections.Generic.HashSet[char]'; foreach ($c in $s.ToCharArray()) { [void]$h.Add($c) }; $h.Count }
+  $pwEchoed = @()
+  foreach ($pwCase in @(
+      @('aaaaaaaaaaaa', '*different characters*'),     # one character, repeated
+      @('abababababab', '*different characters*'),     # two
+      @('abcdeabcdeab', '*different characters*'),     # five: one short of the six that are needed
+      @('abcdefghijkl', '*consecutive characters*'),   # a straight ascending run
+      @('lkjihgfedcba', '*consecutive characters*'),   # descending
+      @('ABCDEFGHIJKL', '*consecutive characters*'),   # case makes no difference
+      @('123456789012', '*consecutive characters*'),   # digits run on past 9: ... 8 9 0 1 2
+      @('345678901234', '*consecutive characters*'),   # the same wrap from the middle (no 123456 in it for the blocklist to catch)
+      @('987654321098', '*consecutive characters*'),   # descending through 0 and on to 9
+      @('Password1234', '*very common password*'),     # a blocklisted base with digits after it
+      @('2024PassWord', '*very common password*'),     # digits before it, any case
+      @('99Backup2024', '*very common password*')      # digits on both sides
+    )) {
+    $m = & $pwVerdict $pwCase[0]
+    Assert ($m -like $pwCase[1]) "the weak passphrase '$($pwCase[0])' is refused, by the right rule ($m)"
+    if ($m.IndexOf($pwCase[0], [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $pwEchoed += $pwCase[0] }
+  }
+  # The starter blocklist, word by word: each is refused on its own with digits after it.
+  foreach ($pwWord in @('password', 'passw0rd', 'qwerty', 'letmein', 'admin', 'welcome', 'iloveyou', 'changeme', '123456', 'abc123', 'sqlserver', 'sqlexpress', 'backup', 'database')) {
+    $pwTyped = $pwWord + '7391028465'
+    $m = & $pwVerdict $pwTyped
+    Assert ($m -like '*very common password*') "the common base '$pwWord', with digits after it, is refused ($m)"
+    if ($m.IndexOf($pwTyped, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $pwEchoed += $pwTyped }
+  }
+  # The same bases in their usual disguise: a symbol standing in for a letter (@ for a, $ for s, ! for i) is
+  # the same password. Each input is 12 or more characters and clears every other rule, and the plain
+  # blocklist accepts it, so only the symbol fold (or, for the last three, the separators) can refuse it.
+  foreach ($pwLeet in @(
+      @('P@ssw0rd1234',    '@ for a, the digit form passw0rd, digits behind it'),
+      @('Pa$$word2026',    '$ for s'),
+      @('Adm!n20262027',   '! for i'),
+      @('Ch@ngeMe12345',   '@ again, in mixed case'),
+      @('P@$$w0rd2026',    'two of the symbols at once'),
+      @('!loveyou-2026',   'a symbol as the very first character'),
+      @('$ql$erver2026',   'the contextual words disguise too'),
+      @('Pa$$word-2026',   'a hyphen between the base and the year'),
+      @('Password-2026',   'separators help nobody, disguise or none'),
+      @('database_2026.07', 'an underscore and a dot'),
+      @('Welcome 2026 08', 'spaces')
+    )) {
+    $m = & $pwVerdict $pwLeet[0]
+    Assert ($m -like '*very common password*') "the common base '$($pwLeet[0])' ($($pwLeet[1])) is refused ($m)"
+    if ($m.IndexOf($pwLeet[0], [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $pwEchoed += $pwLeet[0] }
+  }
+  # Digit look-alikes (0 for o, 3 for e, ...) are deliberately NOT folded: the blocklist carries the digit
+  # forms that matter (passw0rd, 123456, abc123) and a digit at either end is ignored already, so folding every
+  # digit as well would refuse far more than it should. A stated limit of the screen, not an endorsement.
+  Assert ((& $pwVerdict 'w3lc0me-2026') -ceq '') 'digit look-alikes are not folded: w3lc0me-2026 is not the blocklisted welcome'
+  Assert ($pwEchoed.Count -eq 0) 'a refusal never repeats the passphrase it refused'
+
+  # What must NOT be refused matters as much. A blocklisted word is a match only when it is the whole
+  # passphrase (digits and separators aside, symbols folded) - never because it is a part of a longer
+  # one, disguised or not - and no mix of character classes is demanded.
+  foreach ($pwGood in @(
+      'correct-horse-battery-staple-9',
+      'my-nightly-backup-vault-7xQ',            # holds a blocklisted word, only as a part of it
+      'staple-password-giraffe-lantern',
+      'a long enough passphrase',               # the one the escrow tests above rely on
+      'abcdefabcdef',                           # exactly 6 different characters is enough
+      'quietmuddyfoxes',                        # lower-case letters and nothing else
+      '730581946205',                           # digits and nothing else
+      'vault@nightly-7xQ',                      # an incidental symbol that folds to no blocklisted base
+      'staple-p@ssword-giraffe',                # a disguised blocklisted word, but only as a part of the passphrase
+      'v@ult$nightly!-7xQ'                      # all three symbols, none of them making a blocklisted base
+    )) {
+    $m = & $pwVerdict $pwGood
+    Assert ($m -ceq '') "the passphrase '$pwGood' is accepted ($m)"
+  }
+  Assert ((& $pwVerdict 'correct-hor') -like '*at least 12 characters*') 'the 12-character floor is kept: 11 is refused'
+  Assert ((& $pwVerdict 'correct-hors') -ceq '') '  and 12 is accepted'
+  Assert ((& $pwVerdict '') -like '*at least 12 characters*') '  and an empty passphrase is refused as too short, not thrown out of the normalizer'
+
+  # The contextual screen. 'prod-sqlhost-vm' is 15 characters and unremarkable, so on its own it is
+  # accepted: only the host-name rule can be what refuses it below. "Dominant" means the name makes up
+  # MORE THAN HALF of the passphrase (all its occurrences counted); the pair at 17 and 18 characters pins
+  # that from both sides.
+  $pwHost = 'prod-sqlhost-vm'
+  Assert ((& $pwVerdict $pwHost) -ceq '') 'a host-like passphrase is fine when it is nobody''s host name'
+  $m = & $pwVerdict $pwHost @{ HostName = $pwHost }
+  Assert ($m -like '*host name*') "the host name itself is refused as a passphrase ($m)"
+  Assert ((& $pwVerdict 'PROD-SQLHOST-VM' @{ HostName = $pwHost }) -like '*host name*') '  whatever the case'
+  Assert ((& $pwVerdict ($pwHost + '-2026') @{ HostName = $pwHost }) -like '*host name*') '  and with a little added, it is still mostly the host name'
+  Assert ((& $pwVerdict ($pwHost + $pwHost) @{ HostName = $pwHost }) -like '*host name*') '  and so is the name written twice over'
+  $pwName = 'xqzvjwkpy'
+  Assert ((& $pwVerdict ($pwName + 'mbrtnfal') @{ HostName = $pwName }) -like '*host name*') '17 characters of which 9 are the host name (more than half): refused'
+  Assert ((& $pwVerdict ($pwName + 'mbrtnfalz') @{ HostName = $pwName }) -ceq '') '18 characters of which 9 are the host name (exactly half): not dominant, accepted'
+  Assert ((& $pwVerdict ('giraffes-' + $pwHost + '-sunrise-lantern') @{ HostName = $pwHost }) -ceq '') 'a host name inside a long passphrase is no reason to refuse it'
+  $pwInst = 'warehouse-inst-04'
+  Assert ((& $pwVerdict $pwInst) -ceq '') 'an instance-like passphrase is fine when it is nobody''s instance name'
+  $m = & $pwVerdict $pwInst @{ InstanceLabel = $pwInst }
+  Assert ($m -like '*instance name*') "the instance name is refused as a passphrase too ($m)"
+  Assert ((& $pwVerdict 'correct-horse-battery-staple-9' @{ HostName = $pwHost; InstanceLabel = $pwInst }) -ceq '') 'with both names given, a passphrase that is neither is accepted'
+  # An empty needle is an error to String.Replace, so blank names have to be skipped, not screened.
+  Assert ((& $pwVerdict 'correct-horse-battery-staple-9' @{ HostName = ''; InstanceLabel = '   ' }) -ceq '') 'blank host and instance names are no screen at all, and no error'
+
+  # The same screen when it is reached through New-SebEscrow, which is how setup uses it.
+  $m = ''; try { [void](New-SebEscrow -DataKey $dek -Passphrase $pwHost -RecoveryKey $rk -Iterations 1000 -HostName $pwHost) } catch { $m = $_.Exception.Message }
+  Assert ($m -like '*host name*') 'New-SebEscrow screens the passphrase against the host name it is given'
+  $m = ''; try { [void](New-SebEscrow -DataKey $dek -Passphrase $pwInst -RecoveryKey $rk -Iterations 1000 -InstanceLabel $pwInst) } catch { $m = $_.Exception.Message }
+  Assert ($m -like '*instance name*') 'and against the instance name it is given'
+  $pwEsc = New-SebEscrow -DataKey $dek -Passphrase $pwHost -RecoveryKey $rk -Iterations 1000 -HostName 'some-other-box' -InstanceLabel 'OTHERINST'
+  Assert ($pwEsc.Version -eq 2 -and (Get-SebKeyId (Open-SebEscrow -Escrow $pwEsc -Passphrase $pwHost)) -eq (Get-SebKeyId $dek)) 'a passphrase that is neither name still makes an escrow, and it opens'
+
+  # The handler runs only as a whole elevated script, which a unit suite cannot do, so its wiring is pinned
+  # the way ENC-2b pins the ACL: the contextual screen is worth nothing if setup never says whose names.
+  $pwCall = @($wiSetup | Where-Object { $_.GetCommandName() -eq 'Test-SebPassphrase' })
+  $pwArgs = @{}
+  if ($pwCall.Count -eq 1) {
+    $pwEls = @($pwCall[0].CommandElements)
+    for ($pwI = 0; $pwI -lt $pwEls.Count - 1; $pwI++) {
+      if ($pwEls[$pwI] -is [System.Management.Automation.Language.CommandParameterAst]) { $pwArgs[$pwEls[$pwI].ParameterName] = $pwEls[$pwI + 1].Extent.Text }
+    }
+  }
+  Assert ($pwCall.Count -eq 1 -and $pwArgs['HostName'] -match 'COMPUTERNAME' -and $pwArgs['InstanceLabel'] -match 'InstanceName') '-SetupEncryption screens the passphrase against this host''s name and the config''s instance name'
+
+  # The gate has to judge what the key derivation will hash, and that is the NFC form (a Version 2 escrow
+  # normalizes before deriving). A letter typed as a base plus a combining mark is two UTF-16 units but one
+  # character once composed, so counting the typed form lets through a passphrase the derivation sees as
+  # shorter and plainer. These two are built so that counting as typed would ACCEPT them.
+  $pwAccents = (@(0x00E9, 0x00E0, 0x00F9, 0x00F2, 0x00EA, 0x00E2) | ForEach-Object { [string][char]$_ }) -join ''
+  $pwAccentsNfd = $pwAccents.Normalize([System.Text.NormalizationForm]::FormD)
+  Assert ($pwAccents.Length -eq 6 -and $pwAccentsNfd.Length -eq 12 -and (& $pwDistinct $pwAccentsNfd) -ge 6) 'six accented letters: 6 characters composed, but typed decomposed 12 code units of 7 different ones (it would clear the length and variety floors if counted as typed)'
+  Assert ((& $pwVerdict $pwAccentsNfd) -like '*at least 12 characters*') 'typed decomposed they are still 6 characters: refused as too short'
+  Assert ((& $pwVerdict $pwAccents) -like '*at least 12 characters*') '  the same verdict as typed composed'
+  $pwFive = ((@(0x00E9, 0x00E0, 0x00F9, 0x00F2, 0x00EA) * 3) | Select-Object -First 12 | ForEach-Object { [string][char]$_ }) -join ''
+  $pwFiveNfd = $pwFive.Normalize([System.Text.NormalizationForm]::FormD)
+  Assert ($pwFive.Length -eq 12 -and (& $pwDistinct $pwFive) -eq 5 -and $pwFiveNfd.Length -eq 24 -and (& $pwDistinct $pwFiveNfd) -ge 6) 'five accented letters repeated: 12 characters of 5 different ones composed, but 24 code units of 7 different ones typed decomposed'
+  Assert ((& $pwVerdict $pwFiveNfd) -like '*different characters*') 'typed decomposed they are still 5 different characters: refused for variety'
+  Assert ((& $pwVerdict $pwFive) -like '*different characters*') '  the same verdict as typed composed'
+  $pwStrongNfc = 'correct-horse-caf' + [string][char]0x00E9 + '-battery-9'
+  $pwStrongNfd = $pwStrongNfc.Normalize([System.Text.NormalizationForm]::FormD)
+  Assert (-not [string]::Equals($pwStrongNfc, $pwStrongNfd, [System.StringComparison]::Ordinal) -and (& $pwVerdict $pwStrongNfc) -ceq '' -and (& $pwVerdict $pwStrongNfd) -ceq '') 'a strong passphrase with an accent is accepted typed either way'
+  # String.Normalize throws on half a surrogate pair; the gate must say so in words rather than let that escape.
+  $m = & $pwVerdict (([string][char]0xD800) + 'correct-horse-battery')
+  Assert ($m -like '*not valid text*') "half of a surrogate pair is refused with a message, not thrown out of the normalizer ($m)"
+
   # ---- ENC-3. the pipeline: publish names, and back through restore ------------------
   $facts = [pscustomobject]@{ Kind = 'full'; FirstLSN = [decimal]1; LastLSN = [decimal]2; DatabaseBackupLSN = [decimal]0; CheckpointLSN = [decimal]1; Finish = [datetime]'2026-09-25 01:00' }
   $reader = { param($c, $f, $k) $facts }
@@ -2276,6 +2584,43 @@ try {
   Assert ($merged.SharePath -eq '\\new') 'setup''s own values win'
   Assert ($merged.AlertEmailTo -eq 'ops@x.test' -and $merged.ActiveKeyId -eq 'abc' -and $merged.EncryptBackups -eq $true) 'alerting and the encryption key survive a reconfigure'
   Assert ($merged.CreatedUtc -eq 'first') 'and the host keeps its original creation time (the watchdog''s baseline)'
+
+  # ---- ENC-6. every path that touches encryption asks the preflight first ------------------
+  # An old host is faked by shadowing the registry read (the preflight itself runs for real); the
+  # real read is always put back.
+  $pfKey = New-SebRandomBytes 32
+  $pfRing = @{ (Get-SebKeyId $pfKey) = $pfKey }
+  $pfBak = Join-Path $encRoot 'pf.bak'
+  [IO.File]::WriteAllBytes($pfBak, [byte[]](1..200))
+  Protect-SebFile -Source $pfBak -Destination "$pfBak.enc" -Key $pfKey
+  Compress-SebFile -Source $pfBak -Destination "$pfBak.zip"
+  $pfRead = ${function:Get-SebDotNetRelease}
+  $pfConfigDir = $script:SebConfigDir
+  try {
+    ${function:Get-SebDotNetRelease} = { 400000 }   # a host below 4.7.2 (between 4.6.2 and 4.7)
+    $msg = ''; try { [void](Resolve-SebRestoreSource -File "$pfBak.enc" -StagingDir (Join-Path $encRoot 'pf-enc') -Keyring $pfRing) } catch { $msg = $_.Exception.Message }
+    Assert ($msg -like '*4.7.2*Release=400000*') "restoring an encrypted set on an old host says why ($msg)"
+    Assert (-not (Test-Path -LiteralPath (Join-Path $encRoot 'pf-enc\pf.bak'))) '  and decrypts nothing first'
+    $pfGot = Resolve-SebRestoreSource -File "$pfBak.zip" -StagingDir (Join-Path $encRoot 'pf-zip')
+    Assert ((Get-FileHash -LiteralPath $pfGot).Hash -eq (Get-FileHash -LiteralPath $pfBak).Hash) 'a zipped, unencrypted set still restores on an old host - the floor is only for encryption'
+    # The data pass needs SQL, but with encryption on it must refuse before a key is read or a
+    # connection is opened. The config folder is pointed at a scratch one so no real state is read.
+    $script:SebConfigDir = Join-Path $encRoot 'pf-config'
+    $pfStage = Join-Path $encRoot 'pf-stage'; [void](New-Item -ItemType Directory -Path $pfStage -Force)
+    $pfCfg = [pscustomobject]@{ RecoveryMode = 'Simple'; StagingPath = $pfStage; SharePath = (Join-Path $encRoot 'pf-share'); InstanceName = 'I'; NoHashVerify = $false; EncryptBackups = $true }
+    $msg = ''; try { [void](Invoke-SebPass -Config $pfCfg) } catch { $msg = $_.Exception.Message }
+    Assert ($msg -like '*4.7.2*Release=400000*') "the data pass with encryption on refuses an old host before it reads a key or opens SQL ($msg)"
+  }
+  finally { ${function:Get-SebDotNetRelease} = $pfRead; $script:SebConfigDir = $pfConfigDir }
+  # The CLI handlers run only as a whole script (elevated, against the real config), which a unit
+  # suite cannot do. What it can pin is the order that matters: the preflight before any key work.
+  $pfAst = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$null)
+  $pfClauses = @($pfAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] }, $true) | ForEach-Object { $_.Clauses })
+  foreach ($pfCase in @(@('SetupEncryption', 'New-SebEscrow'), @('ImportEncryptionKey', 'Open-SebEscrow'), @('BackupLog', 'Get-SebActiveEncryptionKey'))) {
+    $pfBody = ($pfClauses | Where-Object { $_.Item1.Extent.Text -eq ('$' + $pfCase[0]) } | Select-Object -First 1).Item2.Extent.Text
+    $pfAt = $pfBody.IndexOf('Assert-SebDotNet'); $pfKeyAt = $pfBody.IndexOf($pfCase[1])
+    Assert ($pfAt -ge 0 -and $pfAt -lt $pfKeyAt) "-$($pfCase[0]) runs the preflight before it touches a key"
+  }
 }
 finally { Remove-Item -LiteralPath $encRoot -Recurse -Force -ErrorAction SilentlyContinue }
 
