@@ -2283,14 +2283,14 @@ try {
     $tampered = $big.PSObject.Copy(); $tampered.Iterations = 2147483647
     $msg = ''; try { [void](Open-SebEscrow -Escrow $tampered -Passphrase 'a long enough passphrase') } catch { $msg = $_.Exception.Message }
     Assert ($msg -match 'range|iteration') 'an escrow with 2^31-1 iterations is rejected, not derived'
-    Assert ($msg -ceq 'escrow iteration count 2147483647 is outside the accepted range (max 10000000) - it may be corrupt or tampered') "  with a message that names the count and the limit ($msg)"
+    Assert ($msg -ceq 'escrow iteration count 2147483647 is outside the accepted range (max 2500000) - it may be corrupt or tampered') "  with a message that names the count and the limit ($msg)"
     Assert ($kdfSeen.Count -eq 0) '  and nothing was derived first'
-    $kdfSeen.Clear(); $tampered.Iterations = 10000001
+    $kdfSeen.Clear(); $tampered.Iterations = 2500001
     $msg = ''; try { [void](Open-SebEscrow -Escrow $tampered -Passphrase 'a long enough passphrase') } catch { $msg = $_.Exception.Message }
-    Assert ($msg -like '*iteration count 10000001 is outside the accepted range*' -and $kdfSeen.Count -eq 0) 'one round over the ceiling (10,000,001) is rejected too'
-    $kdfSeen.Clear(); $tampered.Iterations = 10000000
+    Assert ($msg -like '*iteration count 2500001 is outside the accepted range*' -and $kdfSeen.Count -eq 0) 'one round over the ceiling (2,500,001) is rejected too'
+    $kdfSeen.Clear(); $tampered.Iterations = 2500000
     $msg = ''; try { [void](Open-SebEscrow -Escrow $tampered -Passphrase 'a long enough passphrase') } catch { $msg = $_.Exception.Message }
-    Assert ($kdfSeen.Count -eq 1 -and $kdfSeen[0] -eq 10000000 -and $msg -like '*does not open*') 'and exactly the ceiling (10,000,000) is let through to the derivation'
+    Assert ($kdfSeen.Count -eq 1 -and $kdfSeen[0] -eq 2500000 -and $msg -like '*does not open*') 'and exactly the ceiling (2,500,000) is let through to the derivation'
   }
   finally { ${function:Get-SebPassphraseKek} = $kdfReal }
   $tampered.Iterations = 2147483647
@@ -2448,7 +2448,11 @@ try {
       @('Pa$$word-2026',   'a hyphen between the base and the year'),
       @('Password-2026',   'separators help nobody, disguise or none'),
       @('database_2026.07', 'an underscore and a dot'),
-      @('Welcome 2026 08', 'spaces')
+      @('Welcome 2026 08', 'spaces'),
+      @('Password123!',    'a trailing bang after the base'),
+      @('Welcome2024!!',   'two trailing bangs'),
+      @('Changeme123!',    'a trailing bang after change-me'),
+      @('Qwerty123456!',   'a keyboard run with a trailing bang')
     )) {
     $m = & $pwVerdict $pwLeet[0]
     Assert ($m -like '*very common password*') "the common base '$($pwLeet[0])' ($($pwLeet[1])) is refused ($m)"

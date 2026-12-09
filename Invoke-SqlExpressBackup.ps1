@@ -940,8 +940,10 @@ function ConvertFrom-SebRecoveryKey {
 }
 
 # The most PBKDF2 rounds an escrow may ask for; new escrows use 600,000. The count is read back from a
-# file on the share, so it is untrusted: Open-SebEscrow refuses anything above this BEFORE deriving.
-$script:SebEscrowMaxIterations = 10000000
+# file on the share, so it is untrusted: Open-SebEscrow refuses anything above this BEFORE deriving. Kept
+# near ~4x the default (not 10M+, which is ~1 minute of CPU per attempt on a slow box) to bound the
+# denial-of-service a tampered count can cause while still allowing a deliberately raised cost.
+$script:SebEscrowMaxIterations = 2500000
 
 # -NormalizeNfc: one visible passphrase can be typed as different code points (an accented letter as one
 # character, or as a base letter plus a combining mark) and those derive different keys. Version 2
@@ -1035,7 +1037,14 @@ function Test-SebPassphrase {
   $folded = $lower
   foreach ($pair in $script:SebPassphraseSymbolFold) { $folded = $folded.Replace($pair[0], $pair[1]) }
   $common = ($script:SebPassphraseBlocklist | ForEach-Object { [regex]::Escape($_) }) -join '|'
-  if ($folded -match ('^[0-9 ._-]*(?:' + $common + ')[0-9 ._-]*$')) { throw 'the passphrase is a very common password - digits or separators around it, or @ $ ! standing in for letters, do not change that - use a few unrelated words instead' }
+  # A common base stays common under decoration: digits, separators, OR trailing/leading symbols (! @ # ...).
+  # Match on BOTH the symbol-folded form (a symbol standing IN for a letter mid-word: adm!n -> admin) and the
+  # raw lower form (a symbol decorating the ends: password123! -> password), with symbols in the strip class
+  # so either way the bare base is what is compared. Anchored, so a base merely CONTAINED in a longer
+  # passphrase (welcome-to-the-purple-moon) is never refused.
+  $edge = '[0-9 ._!@#$%&*+=~-]*'
+  $blockRe = '^' + $edge + '(?:' + $common + ')' + $edge + '$'
+  if ($folded -match $blockRe -or $lower -match $blockRe) { throw 'the passphrase is a very common password - digits, separators or symbols around it, or @ $ ! standing in for letters, do not change that - use a few unrelated words instead' }
   foreach ($context in @(@('host name', $HostName), @('instance name', $InstanceLabel))) {
     $name = ([string]$context[1]).Trim().ToLowerInvariant()
     if ($name -eq '') { continue }   # an empty needle is an error to String.Replace, and screens nothing
