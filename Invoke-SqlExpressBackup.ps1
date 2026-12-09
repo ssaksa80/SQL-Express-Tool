@@ -991,8 +991,10 @@ function Get-SebEncryptedKeyId {
 
 # Verify the whole file, THEN decrypt: a tampered or truncated backup is refused before a
 # byte of it reaches RESTORE. Keyring is { keyId = [byte[]] }.
+# -VerifyOnly stops after the MAC and the context check: nothing is decrypted and no file is written (the
+# restore pre-checks every file of a chain this way before the first RESTORE).
 function Unprotect-SebFile {
-  param([string]$Source, [string]$Destination, [hashtable]$Keyring, [hashtable]$Expected = $null, [switch]$SkipContextCheck)
+  param([string]$Source, [string]$Destination, [hashtable]$Keyring, [hashtable]$Expected = $null, [switch]$SkipContextCheck, [switch]$VerifyOnly)
   $keyId = Get-SebEncryptedKeyId -Path $Source
   if ($keyId -eq '') { throw ('{0} is not an encrypted backup (or is damaged beyond reading its header)' -f (Split-Path -Leaf $Source)) }
   if ($null -eq $Keyring -or -not $Keyring.ContainsKey($keyId)) {
@@ -1043,6 +1045,7 @@ function Unprotect-SebFile {
         }
       }
     }
+    if ($VerifyOnly) { return }
     $iv = New-Object byte[] 16
     [void]$in.Seek(24, [System.IO.SeekOrigin]::Begin)
     [void]$in.Read($iv, 0, 16)
@@ -1069,7 +1072,7 @@ function Unprotect-SebFile {
   }
   catch {
     if ($null -ne $out) { $out.Dispose(); $out = $null }
-    Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+    if (-not $VerifyOnly) { Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue }
     throw
   }
   finally {
@@ -3345,6 +3348,18 @@ function Expand-SebFile {
   finally { $zip.Dispose() }
 }
 
+# The slot an encrypted restore source must sit in, from where it is under the share ($null for a lone file
+# outside the share). Three cases: a valid slot (checked), under the share but in no valid slot (refused once
+# established - it was moved), wholly outside the share (name + sidecar only).
+function Get-SebEncRestoreExpected {
+  param([string]$File, [string]$SharePath, [bool]$Established)
+  $expected = Resolve-SebExpectedFromPath -Path $File -SharePath $SharePath
+  if ($Established -and $null -eq $expected -and (Test-SebPathUnderShare -Path $File -SharePath $SharePath)) {
+    throw ('{0} is under the backup share but not in a recognized <host>\<instance>\<database>\<kind> slot - it was moved, and was not restored' -f (Split-Path -Leaf $File))
+  }
+  return $expected
+}
+
 # Ensure a local PLAIN backup file to restore from: a .zip source is expanded into StagingDir
 # and the plain path returned; a plain source is returned unchanged (no copy, no decompress).
 # The expanded file lands in StagingDir so it is readable by the SQL service account (the same
@@ -3370,12 +3385,7 @@ function Resolve-SebRestoreSource {
     }
     $decrypted = Join-Path $StagingDir ([System.IO.Path]::GetFileNameWithoutExtension($current))   # strips .enc
     # The slot comes from where the file sits under the share; a file outside the share layout has none.
-    $expected = Resolve-SebExpectedFromPath -Path $current -SharePath $SharePath
-    # Three cases: a valid slot (checked), under the share but in no valid slot (refused once established -
-    # it was moved), wholly outside the share (a lone file: name + sidecar only).
-    if ($Established -and $null -eq $expected -and (Test-SebPathUnderShare -Path $current -SharePath $SharePath)) {
-      throw ('{0} is under the backup share but not in a recognized <host>\<instance>\<database>\<kind> slot - it was moved, and was not restored' -f (Split-Path -Leaf $current))
-    }
+    $expected = Get-SebEncRestoreExpected -File $current -SharePath $SharePath -Established $Established
     Unprotect-SebFile -Source $current -Destination $decrypted -Keyring $Keyring -Expected $expected
     $current = $decrypted
   }
@@ -5213,6 +5223,15 @@ function Test-SebEncryptionEstablished {
   return ($m.Encrypt -or $m.KeyId -ne '')
 }
 
+# The refuse-unencrypted GATE: on only while encryption is CURRENTLY switched on (the toggle in the local
+# public.json/config, which a share-writer cannot change). Not "a key exists": -EncryptBackups Off keeps the
+# key, and an operator who deliberately went back to plaintext must be able to restore those new backups.
+function Test-SebRefuseUnencrypted {
+  param($Context)
+  if ($null -eq $Context) { return $false }
+  return [bool](Get-SebEncryptionMarker $Context).Encrypt
+}
+
 function Read-SebRestoreContext {
   $ctx = $null
   try {
@@ -5501,7 +5520,7 @@ function Get-SebFactsForFile {
 # into a catalogue for Get-SebRestorePlan. Fulls live in hourly/ and daily/, diffs in
 # diff/, logs in log/.
 function Get-SebPointCatalogue {
-  param($Connection, [string]$Root, [string]$HostName, [string]$InstanceLabel, [string]$Database, [bool]$Established = $false, [bool]$AllowUnencrypted = $true)
+  param($Connection, [string]$Root, [string]$HostName, [string]$InstanceLabel, [string]$Database, [bool]$Established = $false, [bool]$AllowUnencrypted = $true, $ExcludedCount = $null)  # optional [ref] counter
   $cat = New-Object System.Collections.ArrayList
   $map = @{ hourly = 'full'; daily = 'full'; diff = 'diff'; log = 'log' }
   foreach ($folderKind in $map.Keys) {
@@ -5511,6 +5530,7 @@ function Get-SebPointCatalogue {
       # encryption is established. (.enc v1 and v2 both stay - a mixed chain is legitimate.)
       if ($Established -and -not $AllowUnencrypted -and $fact.FullName -notlike '*.enc') {
         Write-SebLog ('excluding {0} from the restore set: not encrypted, and encryption is established (use -AllowUnencryptedSource to include it)' -f (Split-Path -Leaf $fact.FullName)) 'WARN'
+        if ($null -ne $ExcludedCount) { $ExcludedCount.Value = [int]$ExcludedCount.Value + 1 }
         continue
       }
       try {
@@ -5668,6 +5688,26 @@ function Invoke-SebRestoreSteps {
   $plan = [pscustomobject]@{ Steps = @($Steps) }
   try {
 
+    # Verify EVERY file of the chain (MAC + bound context) before the first RESTORE: a refusal on a later step
+    # (a relocated log, a pre-4.7.2 host, any tamper) must not arrive after the full step already ran - with
+    # -Replace that would leave the target database in RESTORING. The real resolve below re-verifies as it
+    # decrypts, which is cheap beside RESTORE.
+    $preRing = $null
+    foreach ($pre in @($plan.Steps)) {
+      $preFile = [string]$pre.File
+      if ($Established -and -not $AllowUnencryptedSource -and $preFile -notlike '*.enc') {
+        throw ('{0} is not encrypted, and encryption is established on this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $preFile))
+      }
+      if ($preFile -notlike '*.enc') { continue }
+      if ($null -eq $preRing) {
+        Assert-SebDotNet
+        try { $preRing = Read-SebKeyring }
+        catch { throw ('{0} is encrypted, and the keys are readable only by administrators - run this from an elevated console' -f (Split-Path -Leaf $preFile)) }
+      }
+      $preExpected = Get-SebEncRestoreExpected -File $preFile -SharePath $SharePath -Established $Established
+      Unprotect-SebFile -Source $preFile -Destination '' -Keyring $preRing -Expected $preExpected -VerifyOnly
+    }
+
     # A compressed source is expanded into $decompDir and RESTORE reads the plain file AS THE
     # SQL SERVICE ACCOUNT, which cannot read an operator temp folder. Grant that account read
     # here (discovered from the instance), exactly as staging is granted for backup - but only
@@ -5768,6 +5808,21 @@ function Get-SebLatestRestorePlan {
   return [pscustomobject]@{ Steps = @($steps.ToArray()); RecoveredTo = $recoveredTo }
 }
 
+# Pure. The restore test's plan, with the reason when the encrypted-only catalogue left nothing usable:
+# $Excluded is how many plaintext sets the gate dropped. A plan that does exist but was built with sets
+# excluded carries a Note, so the operator knows the newest chain may be a stale encrypted one.
+function Resolve-SebRestoreTestPlan {
+  param([object[]]$Catalogue = @(), [int]$Excluded = 0)
+  $plan = Get-SebLatestRestorePlan -Catalogue $Catalogue
+  if ($Excluded -le 0) { return $plan }
+  $why = ('{0} plaintext backup set(s) were excluded because encryption is on' -f $Excluded)
+  if ($plan.Error) {
+    return [pscustomobject]@{ Error = ('{0}, and no usable encrypted chain is available yet ({1}) - take an encrypted full backup, or pass -AllowUnencryptedSource' -f $why, $plan.Error) }
+  }
+  $plan | Add-Member -NotePropertyName Note -NotePropertyValue ($why + '; this test covers the newest encrypted chain only (pass -AllowUnencryptedSource to include them)') -Force
+  return $plan
+}
+
 # Pure. Which database to test: never tested first, then the longest ago, ties by name.
 function Select-SebRestoreTestDatabase {
   param([string[]]$Databases = @(), $History)
@@ -5852,10 +5907,12 @@ function Invoke-SebRestoreTest {
     }
 
     Write-SebLog ('restore test: {0} -> {1}' -f $Database, $name)
-    $established = Test-SebEncryptionEstablished $Config
-    $cat = @(Get-SebPointCatalogue -Connection $Connection -Root ([string]$Config.SharePath) -HostName $env:COMPUTERNAME -InstanceLabel ([string]$Config.InstanceName) -Database $Database -Established $established -AllowUnencrypted $AllowUnencryptedSource)
-    $plan = Get-SebLatestRestorePlan -Catalogue $cat
+    $established = Test-SebRefuseUnencrypted $Config
+    $excluded = 0
+    $cat = @(Get-SebPointCatalogue -Connection $Connection -Root ([string]$Config.SharePath) -HostName $env:COMPUTERNAME -InstanceLabel ([string]$Config.InstanceName) -Database $Database -Established $established -AllowUnencrypted $AllowUnencryptedSource -ExcludedCount ([ref]$excluded))
+    $plan = Resolve-SebRestoreTestPlan -Catalogue $cat -Excluded $excluded
     if ($plan.Error) { throw $plan.Error }
+    if ($plan.PSObject.Properties['Note']) { Write-SebLog ('restore test of {0}: {1}' -f $Database, $plan.Note) 'WARN' }
     $result.Steps = @($plan.Steps).Count
 
     # Invoked from inside Invoke-SebRestoreSteps; $workDir resolves to the same folder
@@ -5876,6 +5933,7 @@ function Invoke-SebRestoreTest {
     $result.Result = 'ok'
     $result.RecoveredToUtc = ([datetime]$plan.RecoveredTo).ToUniversalTime().ToString('o')
     $result.Message = ('{0} step(s) restored to {1:yyyy-MM-dd HH:mm}; DBCC CHECKDB clean' -f $result.Steps, [datetime]$plan.RecoveredTo)
+    if ($plan.PSObject.Properties['Note']) { $result.Message += ('; NOTE: ' + $plan.Note) }
   }
   catch {
     $msg = [string]$_.Exception.Message
@@ -6360,7 +6418,7 @@ try {
     $root = [string]$config.SharePath
     $reason = ''
     $sets = @()
-    try { $sets = @(Get-SebRestoreCatalogue -Root $root -Established (Test-SebEncryptionEstablished $config) -AllowUnencrypted ([bool]$AllowUnencryptedSource)) }
+    try { $sets = @(Get-SebRestoreCatalogue -Root $root -Established (Test-SebRefuseUnencrypted $config) -AllowUnencrypted ([bool]$AllowUnencryptedSource)) }
     catch { $reason = [string]$_.Exception.Message }
     if ($sets.Count -eq 0 -and $reason -eq '') {
       $resolved = Resolve-SebLocalShare -Root $root
@@ -6375,7 +6433,7 @@ try {
     $connection = New-SebSqlConnection -DataSource ([string]$config.DataSource) -WindowsAuth
     $prepared = $null
     try {
-      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreInspect -SharePath ([string]$config.SharePath) -Established (Test-SebEncryptionEstablished $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
+      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreInspect -SharePath ([string]$config.SharePath) -Established (Test-SebRefuseUnencrypted $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
       $inspect = Get-SebRestoreInspect -Connection $connection -Path $prepared.Source
       # Report the file the operator picked, not the temp copy it was read through.
       $inspect['Path'] = $RestoreInspect
@@ -6388,7 +6446,7 @@ try {
     $connection = New-SebSqlConnection -DataSource ([string]$config.DataSource) -WindowsAuth
     $prepared = $null
     try {
-      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreVerify -SharePath ([string]$config.SharePath) -Established (Test-SebEncryptionEstablished $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
+      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreVerify -SharePath ([string]$config.SharePath) -Established (Test-SebRefuseUnencrypted $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
       Write-SebStage -Database '' -Stage 'verifying backup media'
       Invoke-SebSqlNonQuery -Connection $connection -Sql ('RESTORE VERIFYONLY FROM DISK = {0} WITH CHECKSUM' -f (Get-SebSqlLiteral $prepared.Source))
       Write-Host (ConvertTo-Json @{ Ok = $true; Error = '' } -Compress)
@@ -6406,7 +6464,7 @@ try {
     # StagingPath, and a temp folder is not readable by that account by default).
     $prepared = $null
     try {
-      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreFrom -SharePath ([string]$config.SharePath) -Established (Test-SebEncryptionEstablished $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
+      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreFrom -SharePath ([string]$config.SharePath) -Established (Test-SebRefuseUnencrypted $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
       $restoreSource = $prepared.Source
       $info = Get-SebRestoreInspect -Connection $connection -Path $restoreSource
       if (-not $info.Readable) {
@@ -6507,7 +6565,7 @@ try {
       Invoke-SebRestoreToPoint -Connection $connection -Root $config.SharePath -HostName $env:COMPUTERNAME -InstanceLabel $chosen.InstanceName `
         -Database $Database -RestoreAs $RestoreAs -StopAt $StopAt -DataDir $dataDir -LogDir $logDir `
         -Replace:([bool]$RestoreReplace) -CloseConnections:([bool]$RestoreCloseConnections) `
-        -Established (Test-SebEncryptionEstablished $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
+        -Established (Test-SebRefuseUnencrypted $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
 
       Write-SebLog ('point-in-time restore finished: {0} -> {1} @ {2}' -f $Database, $RestoreAs, $StopAt)
       Write-Host (ConvertTo-Json @{ Ok = $true; Database = $RestoreAs; Check = 'not verified by the engine - run DBCC CHECKDB separately' } -Compress)

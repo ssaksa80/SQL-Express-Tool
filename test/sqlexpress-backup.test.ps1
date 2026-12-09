@@ -2822,6 +2822,71 @@ try {
   $loneOut = Resolve-SebRestoreSource -File (Join-Path $lone $iset[0].Name) -StagingDir (Join-Path $lone 'rs') -Keyring $ring -SharePath $iShare -Established $true
   Assert ((Get-FileHash -LiteralPath $loneOut).Hash -eq (Get-FileHash $plainF).Hash) 'a genuinely lone file outside the share still restores (name + sidecar only)'
 
+  # ---- ENC-3e. (whole-branch review I3) the whole chain is verified BEFORE the first RESTORE ----
+  $vShare = Join-Path $encRoot ('i3-' + [Guid]::NewGuid().ToString('N'))
+  $vStage = Join-Path $vShare '_stage'; [void](New-Item -ItemType Directory -Path $vStage -Force)
+  $vFullName = 'APPDB_20261029-120000.bak'; $vLogName = 'APPDB_20261029-130000.trn'
+  $vfp = Join-Path $vStage $vFullName; Copy-Item $plainF $vfp
+  $vlp = Join-Path $vStage $vLogName; Copy-Item $plainF $vlp
+  $vFullSet = @(Get-SebPublishSet -Connection $null -StagedPlain $vfp -PlainName $vFullName -Kind 'full' -Compress $false -Encrypt $true -EncryptKey $dek -HeaderReader $reader -HostName 'H' -InstanceLabel 'I' -Database 'APPDB' -PlainBackupName $vFullName)
+  $vLogSet = @(Get-SebPublishSet -Connection $null -StagedPlain $vlp -PlainName $vLogName -Kind 'log' -Compress $false -Encrypt $true -EncryptKey $dek -HeaderReader $reader -HostName 'H' -InstanceLabel 'I' -Database 'APPDB' -PlainBackupName $vLogName)
+  $vGoodFull = Join-Path $vShare 'H\I\APPDB\hourly'; [void](New-Item -ItemType Directory -Path $vGoodFull -Force)
+  foreach ($a in $vFullSet) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $vGoodFull $a.Name) }
+  $vGoodLog = Join-Path $vShare 'H\I\APPDB\log'; [void](New-Item -ItemType Directory -Path $vGoodLog -Force)
+  foreach ($a in $vLogSet) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $vGoodLog $a.Name) }
+  $vMoved = Join-Path $vShare 'H\I\OTHERDB\log'; [void](New-Item -ItemType Directory -Path $vMoved -Force)
+  foreach ($a in $vLogSet) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $vMoved $a.Name) }
+  $vFullEnc = Join-Path $vGoodFull $vFullSet[0].Name
+  $vLogEnc = Join-Path $vGoodLog $vLogSet[0].Name
+  $vMovedEnc = Join-Path $vMoved $vLogSet[0].Name
+  $vExp = @{ Host = 'H'; Instance = 'I'; Db = 'APPDB' }
+
+  # -VerifyOnly: MAC + context, no output file.
+  $vOut = Join-Path $vShare 'verifyonly.out'
+  Unprotect-SebFile -Source $vFullEnc -Destination $vOut -Keyring $ring -Expected $vExp -VerifyOnly
+  Assert (-not (Test-Path -LiteralPath $vOut)) '-VerifyOnly on a valid file succeeds and writes no output file'
+  Unprotect-SebFile -Source $vFullEnc -Destination '' -Keyring $ring -Expected $vExp -VerifyOnly
+  Assert $true '-VerifyOnly needs no destination'
+  $vm = ''; try { Unprotect-SebFile -Source $vMovedEnc -Destination $vOut -Keyring $ring -Expected @{ Host = 'H'; Instance = 'I'; Db = 'OTHERDB' } -VerifyOnly } catch { $vm = $_.Exception.Message }
+  Assert ($vm -like '*moved or substituted*' -and -not (Test-Path -LiteralPath $vOut)) '-VerifyOnly refuses a relocated file (context check), with no output'
+  $vTam = Join-Path $vShare 'tampered.bak.enc'
+  $vb = [IO.File]::ReadAllBytes($vFullEnc); $vb[$vb.Length - 40] = [byte]($vb[$vb.Length - 40] -bxor 1); [IO.File]::WriteAllBytes($vTam, $vb)
+  $vm = ''; try { Unprotect-SebFile -Source $vTam -Destination $vOut -Keyring $ring -VerifyOnly } catch { $vm = $_.Exception.Message }
+  Assert ($vm -like '*integrity check*' -and -not (Test-Path -LiteralPath $vOut)) '-VerifyOnly refuses a MAC-tampered file, with no output'
+
+  # Invoke-SebRestoreSteps against a spy: record every SQL statement, restore nothing.
+  $vSaved = @{}
+  foreach ($n in @('Read-SebKeyring', 'Get-SebSqlServiceAccount', 'Get-SebRestoreInspect', 'Invoke-SebSqlNonQuery')) { $vSaved[$n] = (Get-Item "function:$n").ScriptBlock }
+  $script:vSql = New-Object System.Collections.ArrayList
+  try {
+    function Read-SebKeyring { return $ring }
+    function Get-SebSqlServiceAccount { param($Connection) return '' }
+    function Get-SebRestoreInspect { param($Connection, [string]$Path) return [pscustomobject]@{ Readable = $true; ReadReason = ''; Files = @([pscustomobject]@{ LogicalName = 'a'; Type = 'D'; SizeBytes = 1; PhysicalName = 'x' }) } }
+    function Invoke-SebSqlNonQuery { param($Connection, [string]$Sql) [void]$script:vSql.Add($Sql) }
+    $stepsOf = { param($l) @([pscustomobject]@{ Kind = 'full'; File = $vFullEnc; Recovery = $false; StopAt = $null }, [pscustomobject]@{ Kind = 'log'; File = $l; Recovery = $true; StopAt = $null }) }
+    $vwork = Join-Path $vShare 'work'; [void](New-Item -ItemType Directory -Path $vwork -Force)
+    $runSteps = { param($l) Invoke-SebRestoreSteps -Connection $null -Steps (& $stepsOf $l) -RestoreAs 'Scratch' -DataDir $vwork -LogDir $vwork -WorkDir $vwork -SharePath $vShare -Established $true }
+
+    $script:vSql.Clear()
+    [void](& $runSteps $vLogEnc)
+    $okRestores = @($script:vSql | Where-Object { $_ -like 'RESTORE *' }).Count
+    Assert ($okRestores -eq 2) "an all-valid chain still restores both steps (got $okRestores RESTORE statement(s))"
+
+    $script:vSql.Clear()
+    $vm = ''; try { [void](& $runSteps $vMovedEnc) } catch { $vm = $_.Exception.Message }
+    Assert ($vm -like '*moved or substituted*') 'a chain whose LATER step is a relocated log is refused'
+    $badRestores = @($script:vSql | Where-Object { $_ -like 'RESTORE *' }).Count
+    Assert ($badRestores -eq 0) "and NO RESTORE was issued before the refusal (got $badRestores) - the full step did not run first"
+
+    $vTamLog = Join-Path $vGoodLog 'APPDB_20261029-140000.trn.enc'
+    $lb = [IO.File]::ReadAllBytes($vLogEnc); $lb[$lb.Length - 40] = [byte]($lb[$lb.Length - 40] -bxor 1); [IO.File]::WriteAllBytes($vTamLog, $lb)
+    $script:vSql.Clear()
+    $vm = ''; try { [void](& $runSteps $vTamLog) } catch { $vm = $_.Exception.Message }
+    Assert ($vm -like '*integrity check*' -and @($script:vSql | Where-Object { $_ -like 'RESTORE *' }).Count -eq 0) 'a MAC-tampered later step is refused with zero RESTORE issued'
+  }
+  finally {
+    foreach ($n in $vSaved.Keys) { Set-Item -Path "function:script:$n" -Value $vSaved[$n] }
+  }
   # ---- ENC-4. names with .enc are backups everywhere ----------------------------------
   Assert ((Get-SebStampFromName -Name 'db_20260925-013000.trn.zip.enc' -Fallback ([datetime]'2000-01-01')) -eq [datetime]'2026-09-25 01:30:00') 'the stamp is read through .zip.enc'
   $fd = Join-Path $encRoot 'facts'; [void](New-Item -ItemType Directory -Path $fd)
@@ -3172,4 +3237,44 @@ try {
 }
 finally { Remove-Item -LiteralPath $t8Root -Recurse -Force -ErrorAction SilentlyContinue }
 
+# --- WBR I2: the refuse-unencrypted gate follows the CURRENT EncryptBackups toggle ---
+$g1 = [pscustomobject]@{ EncryptBackups = $false; ActiveKeyId = 'k1' }
+$g2 = [pscustomobject]@{ EncryptBackups = $true; ActiveKeyId = '' }
+$g3 = [pscustomobject]@{ EncryptBackups = $true; ActiveKeyId = 'k1' }
+Assert (-not (Test-SebRefuseUnencrypted $g1)) 'EncryptBackups off with a key kept: the gate is OFF (plaintext admitted)'
+Assert (Test-SebEncryptionEstablished $g1) '  while the instance still reads as established for its other uses'
+Assert (Test-SebRefuseUnencrypted $g2) 'EncryptBackups on (no key yet): the gate is ON'
+Assert (Test-SebRefuseUnencrypted $g3) 'EncryptBackups on with a key: the gate is ON'
+Assert (-not (Test-SebRefuseUnencrypted $null)) 'a null context never refuses'
+Assert (-not (Test-SebRefuseUnencrypted ([pscustomobject]@{ DataSource = 'x' }))) 'a context without the flag never refuses'
+$i2Root = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-i2-' + [guid]::NewGuid().ToString('N'))
+try {
+  $i2Dir = Join-Path $i2Root 'host/inst/APPDB/hourly'
+  New-Item -ItemType Directory -Path $i2Dir -Force | Out-Null
+  $i2Side = '{"FirstLSN":1,"LastLSN":2,"DatabaseBackupLSN":1,"CheckpointLSN":1,"Finish":"2026-09-05T07:00:00.0000000Z"}'
+  $i2a = Join-Path $i2Dir 'APPDB_20260905-070000.bak'
+  $i2b = Join-Path $i2Dir 'APPDB_20260905-080000.bak'
+  foreach ($f in @($i2a, $i2b)) { Set-Content -LiteralPath $f -Value 'x' -Encoding ASCII; Set-Content -LiteralPath ($f + '.meta.json') -Value $i2Side -Encoding ASCII }
+  $i2Args = @{ Connection = $null; Root = $i2Root; HostName = 'host'; InstanceLabel = 'inst'; Database = 'APPDB' }
+  $cOff = @(Get-SebPointCatalogue @i2Args -Established (Test-SebRefuseUnencrypted $g1) -AllowUnencrypted $false)
+  Assert ($cOff.Count -eq 2) 'gate off (EncryptBackups Off, key kept): both plaintext sets are in the point catalogue'
+  $cnt = 0
+  $cOn = @(Get-SebPointCatalogue @i2Args -Established (Test-SebRefuseUnencrypted $g3) -AllowUnencrypted $false -ExcludedCount ([ref]$cnt))
+  Assert ($cOn.Count -eq 0 -and $cnt -eq 2) "gate on: both plaintext sets are excluded and counted (excluded=$cnt)"
+  $rOff = @(Get-SebRestoreCatalogue -Root $i2Root -Established (Test-SebRefuseUnencrypted $g1) -AllowUnencrypted $false)
+  Assert ($rOff.Count -eq 2) 'gate off: the restore list shows the plaintext sets'
+  $rOn = @(Get-SebRestoreCatalogue -Root $i2Root -Established (Test-SebRefuseUnencrypted $g3) -AllowUnencrypted $false)
+  Assert ($rOn.Count -eq 0) 'gate on: the restore list hides the plaintext sets'
+
+  # -TestRestore: say WHY there is no plan, with the count
+  $plainOnly = Resolve-SebRestoreTestPlan -Catalogue $cOn -Excluded $cnt
+  Assert ($plainOnly.Error -like '*2 plaintext backup set(s) were excluded*' -and $plainOnly.Error -like '*encrypted full*' -and $plainOnly.Error -like '*-AllowUnencryptedSource*') 'restore test: a plaintext-only catalogue names the exclusion and its count, not a bare "no full"'
+  $bare = Resolve-SebRestoreTestPlan -Catalogue @() -Excluded 0
+  Assert ($bare.Error -like '*no full backup*' -and $bare.Error -notlike '*excluded*') 'restore test: with nothing excluded the plain no-full error is unchanged'
+  $okPlan = Resolve-SebRestoreTestPlan -Catalogue $cOff -Excluded 0
+  Assert (-not $okPlan.Error -and @($okPlan.Steps).Count -ge 1) 'restore test: an admitted plaintext catalogue yields a plan'
+  $stale = Resolve-SebRestoreTestPlan -Catalogue $cOff -Excluded 3
+  Assert (-not $stale.Error -and $stale.Note -like '*3 plaintext backup set(s) were excluded*') 'restore test: a usable plan with exclusions carries a note naming the count'
+}
+finally { Remove-Item -LiteralPath $i2Root -Recurse -Force -ErrorAction SilentlyContinue }
 Write-Host 'ALL PASS'
