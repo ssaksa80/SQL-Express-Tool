@@ -137,6 +137,7 @@ param(
   [switch]$RotateKey,
   [switch]$ImportEncryptionKey,
   [string]$EncryptionKeyFile,       # an escrow file to import from, instead of the share
+  [string]$RecoveryKeyOutFile,     # -SetupEncryption/-RotateKey: write the recovery key here (DPAPI CurrentUser JSON) instead of printing it
   [string]$EncryptionSecretsFile,   # DPAPI CurrentUser JSON {Passphrase|RecoveryKey} from the app, deleted after reading
   [ValidateSet('On', 'Off')]
   [string]$EncryptBackups = 'Off',
@@ -2842,6 +2843,44 @@ function Read-SebAlertSecretsFile {
     if ($null -ne $bytes) { [System.Array]::Clear($bytes, 0, $bytes.Length) }
     Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
   }
+}
+
+# Writes $Data to $Path as base64( DPAPI-Protect( UTF8( JSON ), no entropy, CurrentUser ) ).
+# CurrentUser on purpose: the elevated setup job writes it and the user's own app reads it
+# back across the UAC boundary under the same SID. No entropy, for the same reason.
+function Protect-SebCurrentUserJson {
+  param([hashtable]$Data, [string]$Path)
+  Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
+  $plain = [System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $Data -Compress))
+  try {
+    $sealed = [System.Security.Cryptography.ProtectedData]::Protect($plain, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    [System.IO.File]::WriteAllText($Path, [Convert]::ToBase64String($sealed), (New-Object System.Text.UTF8Encoding($false)))
+  }
+  finally { [System.Array]::Clear($plain, 0, $plain.Length) }
+}
+
+# The one-time recovery key output of -SetupEncryption / -RotateKey. With an out-file the
+# key goes only there (DPAPI) - never to stdout, which the elevated job's log captures.
+function Write-SebRecoveryKeyOutput {
+  param([string]$RecoveryText, [string]$KeyId, [bool]$OnShare, [string]$OutFile = '')
+  if (-not [string]::IsNullOrWhiteSpace($OutFile)) {
+    Protect-SebCurrentUserJson -Data @{ RecoveryKey = $RecoveryText } -Path $OutFile
+    Write-Host ''
+    Write-Host '== The recovery key was handed to the app (protected for this Windows user). =='
+    if (-not $OnShare) { Write-Host '   (the key escrow will be copied to the share by the next backup pass)' }
+    Write-Host (ConvertTo-Json @{ Ok = $true; KeyId = $KeyId; EscrowOnShare = $OnShare } -Compress)
+    return
+  }
+  Write-Host ''
+  Write-Host '== RECOVERY KEY - write it down or store it in a password manager NOW ===='
+  Write-Host ''
+  Write-Host ('   ' + $RecoveryText)
+  Write-Host ''
+  Write-Host '   It is shown once and stored nowhere. With it, or the passphrase, a rebuilt server'
+  Write-Host '   can restore these backups (-ImportEncryptionKey). Without either, nobody can.'
+  Write-Host '========================================================================='
+  if (-not $OnShare) { Write-Host '   (the key escrow will be copied to the share by the next backup pass)' }
+  Write-Host (ConvertTo-Json @{ Ok = $true; KeyId = $KeyId; RecoveryKey = $RecoveryText; EscrowOnShare = $OnShare } -Compress)
 }
 
 function Show-SebOffsiteStatus {
@@ -6630,17 +6669,8 @@ try {
     $onShare = Sync-SebEscrowToShare -Config $config
     $recoveryText = Format-SebRecoveryKey $recovery
     Write-SebLog ('encryption set up: key {0}; new backups are encrypted{1}' -f $keyId, $(if ($existingId -ne '') { ' (rotated from ' + $existingId + ', kept for older backups)' } else { '' }))
-    Write-Host ''
-    Write-Host '== RECOVERY KEY - write it down or store it in a password manager NOW ===='
-    Write-Host ''
-    Write-Host ('   ' + $recoveryText)
-    Write-Host ''
-    Write-Host '   It is shown once and stored nowhere. With it, or the passphrase, a rebuilt server'
-    Write-Host '   can restore these backups (-ImportEncryptionKey). Without either, nobody can.'
-    Write-Host '========================================================================='
-    if (-not $onShare) { Write-Host '   (the key escrow will be copied to the share by the next backup pass)' }
+    Write-SebRecoveryKeyOutput -RecoveryText $recoveryText -KeyId $keyId -OnShare ([bool]$onShare) -OutFile $RecoveryKeyOutFile
     Write-SebPublicSummary -Config $config -State (Read-SebState)   # refresh the unelevated 'established' marker now (covers -RotateKey)
-    Write-Host (ConvertTo-Json @{ Ok = $true; KeyId = $keyId; RecoveryKey = $recoveryText; EscrowOnShare = $onShare } -Compress)
     [System.Array]::Clear($dataKey, 0, $dataKey.Length); [System.Array]::Clear($recovery, 0, $recovery.Length)
   }
   elseif ($ImportEncryptionKey) {

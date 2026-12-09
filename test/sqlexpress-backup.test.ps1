@@ -2837,6 +2837,27 @@ try {
     $pfAt = $pfBody.IndexOf('Assert-SebDotNet'); $pfKeyAt = $pfBody.IndexOf($pfCase[1])
     Assert ($pfAt -ge 0 -and $pfAt -lt $pfKeyAt) "-$($pfCase[0]) runs the preflight before it touches a key"
   }
+
+  # --- hardening Task 10: the recovery key leaves via a DPAPI CurrentUser out-file, not stdout ---
+  Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
+  $rkFake = 'ABCD1234-FAKE-KEY0-TEST-0000-1111'
+  $rkPath = "$encRoot\rk.bin"
+  Protect-SebCurrentUserJson @{ RecoveryKey = $rkFake } $rkPath
+  $rkRaw = [IO.File]::ReadAllText($rkPath)
+  Assert ($rkRaw -notmatch 'ABCD1234') 'hardening T10: the recovery-key out-file is not plaintext'
+  $rkBack = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($rkRaw.Trim()), $null, 'CurrentUser'))
+  Assert ($rkBack -match 'ABCD1234') 'hardening T10: it round-trips under DPAPI CurrentUser with no entropy'
+  Assert ((($rkBack | ConvertFrom-Json).RecoveryKey) -ceq $rkFake) 'hardening T10: the blob is a flat JSON object with a RecoveryKey field'
+  Remove-Item -LiteralPath $rkPath -Force
+  $rkOut = Write-SebRecoveryKeyOutput -RecoveryText $rkFake -KeyId 'k1' -OnShare $true -OutFile $rkPath 6>&1 | Out-String
+  Assert ($rkOut -notmatch 'ABCD1234') 'hardening T10: with -RecoveryKeyOutFile the key is on neither stdout nor the JSON result'
+  Assert ($rkOut -match '"Ok":true' -and $rkOut -match '"KeyId":"k1"' -and $rkOut -notmatch 'RecoveryKey') 'hardening T10: the JSON result is still emitted, without a RecoveryKey field'
+  $rkBack2 = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String(([IO.File]::ReadAllText($rkPath)).Trim()), $null, 'CurrentUser'))
+  Assert ($rkBack2 -match 'ABCD1234') 'hardening T10: the out-file written by the setup output holds the key'
+  $rkOut = Write-SebRecoveryKeyOutput -RecoveryText $rkFake -KeyId 'k1' -OnShare $true -OutFile '' 6>&1 | Out-String
+  Assert ($rkOut -match 'ABCD1234-FAKE' -and $rkOut -match '"RecoveryKey"') 'hardening T10: without the parameter the console path is unchanged (key printed and in the JSON)'
+  $rkBody = (($pfClauses | Where-Object { $_.Item1.Extent.Text -eq '$SetupEncryption' } | Select-Object -First 1).Item2.Extent.Text)
+  Assert ($rkBody -match 'Write-SebRecoveryKeyOutput' -and $rkBody -match '-OutFile \$RecoveryKeyOutFile') 'hardening T10: the -SetupEncryption handler (and so -RotateKey) routes through the out-file branch'
 }
 finally { Remove-Item -LiteralPath $encRoot -Recurse -Force -ErrorAction SilentlyContinue }
 
