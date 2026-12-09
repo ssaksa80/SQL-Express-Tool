@@ -2741,6 +2741,38 @@ try {
     Remove-Item -LiteralPath $stage -Recurse -Force
   }
 
+  # ---- ENC-3b. a published backup carries a bound context (host/instance/db/name + sidecar hash) ----
+  foreach ($zip in @($false, $true)) {
+    $bind = Join-Path $encRoot ('bind-' + [Guid]::NewGuid().ToString('N')); [void](New-Item -ItemType Directory -Path $bind)
+    $bStage = Join-Path $bind 'stage'; [void](New-Item -ItemType Directory -Path $bStage)
+    $bPlainName = 'APPDB_20261029-120000.bak'
+    $bsp = Join-Path $bStage $bPlainName; Copy-Item $plainF $bsp
+    $bset = @(Get-SebPublishSet -Connection $null -StagedPlain $bsp -PlainName $bPlainName -Kind 'full' -Compress $zip -Encrypt $true -EncryptKey $dek -HeaderReader $reader -HostName 'H' -InstanceLabel 'I' -Database 'APPDB' -PlainBackupName $bPlainName)
+    $bShare = Join-Path $bind 'share'; $bDir = Join-Path $bShare 'H\I\APPDB\hourly'; [void](New-Item -ItemType Directory -Path $bDir -Force)
+    foreach ($a in $bset) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $bDir $a.Name) }
+    $bEnc = Join-Path $bDir $bset[0].Name; $bMeta = Join-Path $bDir $bset[1].Name
+    $bOut = Join-Path $bind 'out.bin'
+    $wrong = $false; try { Unprotect-SebFile -Source $bEnc -Destination $bOut -Keyring $ring -Expected @{ Host = 'H'; Instance = 'I'; Db = 'OTHERDB' } } catch { $wrong = $true }
+    Assert $wrong "zip=$zip a published backup is REFUSED when restored as another database's slot"
+    $wrongH = $false; try { Unprotect-SebFile -Source $bEnc -Destination $bOut -Keyring $ring -Expected @{ Host = 'X'; Instance = 'I'; Db = 'APPDB' } } catch { $wrongH = $true }
+    Assert $wrongH '  and as another host'
+    Unprotect-SebFile -Source $bEnc -Destination $bOut -Keyring $ring -Expected @{ Host = 'H'; Instance = 'I'; Db = 'APPDB' }
+    Assert (Test-Path -LiteralPath $bOut) '  and restores through its own slot'
+    Remove-Item -LiteralPath $bOut -Force
+    $viaShare = Resolve-SebRestoreSource -File $bEnc -StagingDir (Join-Path $bind 'rs') -Keyring $ring -SharePath $bShare
+    Assert (Test-Path -LiteralPath $viaShare) '  and resolves through the real share layout (names match what the restore side derives)'
+    $sideBytes = [IO.File]::ReadAllBytes($bMeta)
+    $rawEnc = [IO.File]::ReadAllBytes($bEnc)
+    $ctxLen = ([int]$rawEnc[40] * 256) + [int]$rawEnc[41]
+    Assert ($ctxLen -gt 0) '  and the context is not empty'
+    $ctxText = [System.Text.Encoding]::ASCII.GetString($rawEnc, 42, $ctxLen)
+    Assert ($ctxText -ceq ('seb-ctx-v1|H|I|APPDB|' + $bPlainName + '|' + (Get-SebSha256Hex $sideBytes))) '  and binds host, instance, db, plain name and the hash of the exact sidecar bytes on disk'
+    [IO.File]::WriteAllBytes($bMeta, [byte[]]($sideBytes + [byte[]]@(32)))
+    $subst = $false; try { [void](Resolve-SebRestoreSource -File $bEnc -StagingDir (Join-Path $bind 'rs2') -Keyring $ring -SharePath $bShare) } catch { $subst = $true }
+    Assert $subst '  and a substituted sidecar is refused'
+    Remove-Item -LiteralPath $bind -Recurse -Force
+  }
+
   # ---- ENC-4. names with .enc are backups everywhere ----------------------------------
   Assert ((Get-SebStampFromName -Name 'db_20260925-013000.trn.zip.enc' -Fallback ([datetime]'2000-01-01')) -eq [datetime]'2026-09-25 01:30:00') 'the stamp is read through .zip.enc'
   $fd = Join-Path $encRoot 'facts'; [void](New-Item -ItemType Directory -Path $fd)

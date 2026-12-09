@@ -3458,14 +3458,19 @@ function Save-SebCopyOrPend {
 # is injectable for testing; it defaults to a real RESTORE HEADERONLY of the plain file.
 function Get-SebPublishSet {
   param($Connection, [string]$StagedPlain, [string]$PlainName, [string]$Kind, [bool]$Compress, [scriptblock]$HeaderReader,
-        [bool]$Encrypt = $false, [byte[]]$EncryptKey)
+        [bool]$Encrypt = $false, [byte[]]$EncryptKey,
+        [string]$HostName = '', [string]$InstanceLabel = '', [string]$Database = '', [string]$PlainBackupName = '')
   if (-not $Compress -and -not $Encrypt) {
     return @([pscustomobject]@{ Src = $StagedPlain; Name = $PlainName })
   }
   if (-not $HeaderReader) { $HeaderReader = { param($c, $f, $k) Get-SebRestoreHeaderFacts -Connection $c -File $f -Kind $k } }
+  if ([string]::IsNullOrEmpty($PlainBackupName)) { $PlainBackupName = $PlainName }
   # Facts from the PLAIN file: neither a .zip nor ciphertext can be read by RESTORE
   # HEADERONLY, so the sidecar is the catalogue's only view of what is inside.
   $facts = & $HeaderReader $Connection $StagedPlain $Kind
+  # The sidecar bytes are built ONCE, before anything is encrypted: their hash is bound into the
+  # encrypted file's context, and the very same bytes are what is written to disk below.
+  $sidecarBytes = [System.Text.Encoding]::ASCII.GetBytes([string](Get-SebSidecarJson -Facts $facts))
   $src = $StagedPlain
   $name = $PlainName
   if ($Compress) {
@@ -3478,13 +3483,19 @@ function Get-SebPublishSet {
     # Compress first, then encrypt: ciphertext does not compress. The zip was only ever a
     # step on the way - it is not published, so it goes as soon as its .enc exists.
     $stagedEnc = $src + '.enc'
-    Protect-SebFile -Source $src -Destination $stagedEnc -Key $EncryptKey
+    # Host/instance/db are the same safe names that form the share folders, so the restore side's
+    # path-derived slot equals what is bound here.
+    $ctxLine = Get-SebEncContextLine -Ctx @{
+      Host = (Get-SebSafeName $HostName); Instance = (Get-SebSafeName $InstanceLabel); Db = (Get-SebSafeName $Database)
+      PlainName = $PlainBackupName; SidecarHash = (Get-SebSha256Hex $sidecarBytes)
+    }
+    Protect-SebFile -Source $src -Destination $stagedEnc -Key $EncryptKey -Context ([System.Text.Encoding]::ASCII.GetBytes($ctxLine))
     if ($Compress) { Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue }
     $src = $stagedEnc
     $name = $name + '.enc'
   }
   $stagedMeta = Get-SebSidecarName $src
-  Set-Content -LiteralPath $stagedMeta -Value (Get-SebSidecarJson -Facts $facts) -Encoding ASCII
+  [System.IO.File]::WriteAllBytes($stagedMeta, $sidecarBytes)   # byte-exact: what was hashed is what lands
   return @(
     [pscustomobject]@{ Src = $src;        Name = $name }
     [pscustomobject]@{ Src = $stagedMeta; Name = (Get-SebSidecarName $name) }
@@ -3757,7 +3768,7 @@ FROM sys.databases AS d
         # The anchor is the log chain's base. If the share refuses it, record and keep it
         # (do not orphan it) and still take the log: the base is safe locally, and the anchor
         # and the log then drain to the share together on the next run.
-        foreach ($art in @(Get-SebPublishSet -Connection $Connection -StagedPlain $anchorStaged -PlainName $anchorName -Kind 'full' -Compress $Compress -Encrypt $Encrypt -EncryptKey $EncryptKey)) {
+        foreach ($art in @(Get-SebPublishSet -Connection $Connection -StagedPlain $anchorStaged -PlainName $anchorName -Kind 'full' -Compress $Compress -Encrypt $Encrypt -EncryptKey $EncryptKey -HostName $HostName -InstanceLabel $InstanceLabel -Database $db -PlainBackupName $anchorName)) {
           Save-SebCopyOrPend -Staged $art.Src -Dest (Join-Path $anchorDir $art.Name) -Database $db -Kind 'hourly' -PendingList $pendingList -NoHash:$NoHash
         }
         if ($Compress -or $Encrypt) { Remove-Item -LiteralPath $anchorStaged -Force -ErrorAction SilentlyContinue }
@@ -3767,7 +3778,7 @@ FROM sys.databases AS d
       # BACKUP LOG has already truncated the chain, so a refused copy must not throw the .trn
       # away: record it and keep it staged for the next run's drain instead of losing the
       # interval. A pending copy is not a per-database failure - the log itself was taken.
-      foreach ($art in @(Get-SebPublishSet -Connection $Connection -StagedPlain $logStaged -PlainName $logName -Kind 'log' -Compress $Compress -Encrypt $Encrypt -EncryptKey $EncryptKey)) {
+      foreach ($art in @(Get-SebPublishSet -Connection $Connection -StagedPlain $logStaged -PlainName $logName -Kind 'log' -Compress $Compress -Encrypt $Encrypt -EncryptKey $EncryptKey -HostName $HostName -InstanceLabel $InstanceLabel -Database $db -PlainBackupName $logName)) {
         Save-SebCopyOrPend -Staged $art.Src -Dest (Join-Path $logDir $art.Name) -Database $db -Kind 'log' -PendingList $pendingList -NoHash:$NoHash
       }
       if ($Compress -or $Encrypt) { Remove-Item -LiteralPath $logStaged -Force -ErrorAction SilentlyContinue }
@@ -4012,7 +4023,7 @@ GROUP BY database_id
           $destDir = Get-SebBackupPath -Root $Config.SharePath -HostName $hostName -InstanceLabel $instanceLabel -Database $database -Kind $destKind
           Write-SebStage -Database $database -Stage ('copy-' + $kind)
           $copyOk = $true
-          foreach ($art in @(Get-SebPublishSet -Connection $connection -StagedPlain $staged -PlainName $fileName -Kind $kind -Compress $compress -Encrypt $encrypt -EncryptKey $encryptKey)) {
+          foreach ($art in @(Get-SebPublishSet -Connection $connection -StagedPlain $staged -PlainName $fileName -Kind $kind -Compress $compress -Encrypt $encrypt -EncryptKey $encryptKey -HostName $hostName -InstanceLabel $instanceLabel -Database $database -PlainBackupName $fileName)) {
             $dest = Join-Path $destDir $art.Name
             try {
               Copy-SebVerified -Source $art.Src -Destination $dest -NoHash:$noHash
@@ -4089,7 +4100,7 @@ GROUP BY database_id
             -HourlyKeep ([int]$Config.HourlyKeep) -DailyKeepDays ([int]$Config.DailyKeepDays)
 
           Write-SebStage -Database $database -Stage 'copy'
-          $publishSet = @(Get-SebPublishSet -Connection $connection -StagedPlain $staged -PlainName $fileName -Kind $kind -Compress $compress -Encrypt $encrypt -EncryptKey $encryptKey)
+          $publishSet = @(Get-SebPublishSet -Connection $connection -StagedPlain $staged -PlainName $fileName -Kind $kind -Compress $compress -Encrypt $encrypt -EncryptKey $encryptKey -HostName $hostName -InstanceLabel $instanceLabel -Database $database -PlainBackupName $fileName)
           $targets = @(@{ Dir = $hourlyDir; Kind = 'hourly' })
           if ($plan.PromoteToDaily) { $targets += @{ Dir = $dailyDir; Kind = 'daily' } }
 
