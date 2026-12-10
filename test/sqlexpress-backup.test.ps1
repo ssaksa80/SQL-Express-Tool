@@ -216,6 +216,13 @@ $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($reopened)
 try { $roundTripped = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
 finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
 Assert ($roundTripped -eq 'hunter2!') 'a SecureString seals and reopens without ever becoming a managed string in the script'
+
+# ConvertFrom-SebSecureToPlain: the encryption CLI's SecureString -> text step (frees its BSTR).
+$plainSecure = New-Object System.Security.SecureString
+foreach ($ch in 'Hunter2-passphrase!'.ToCharArray()) { $plainSecure.AppendChar($ch) }
+$plainSecure.MakeReadOnly()
+Assert ((ConvertFrom-SebSecureToPlain $plainSecure) -eq 'Hunter2-passphrase!') 'the SecureString helper round-trips the exact text'
+Assert ((ConvertFrom-SebSecureToPlain (New-Object System.Security.SecureString)) -eq '') 'the SecureString helper returns an empty string for an empty secret'
 Assert ($reopened.IsReadOnly()) 'the reopened SecureString is read-only, as SqlCredential requires'
 
 # ---- 7. redaction is an allow-list ------------------------------------------------
@@ -2185,10 +2192,10 @@ try {
   (New-Object Random 11).NextBytes($data)
   [IO.File]::WriteAllBytes($plainF, $data)
   Protect-SebFile -Source $plainF -Destination "$plainF.enc" -Key $dek
-  Assert ((Get-Item "$plainF.enc").Length -eq ($data.Length + 40 + 32 + (16 - $data.Length % 16))) 'the encrypted file is header + padded ciphertext + tag, nothing more'
+  Assert ((Get-Item "$plainF.enc").Length -eq ($data.Length + 42 + 32 + (16 - $data.Length % 16))) 'the encrypted file is header + empty context + padded ciphertext + tag, nothing more'
   Assert ((Get-SebEncryptedKeyId "$plainF.enc") -eq (Get-SebKeyId $dek)) 'the header names the key it was written with'
   $raw = [IO.File]::ReadAllBytes("$plainF.enc")
-  Assert (-not ([System.Text.Encoding]::ASCII.GetString($raw, 72, 64) -eq [System.Text.Encoding]::ASCII.GetString($data, 32, 64))) 'the body is not the plaintext'
+  Assert (-not ([System.Text.Encoding]::ASCII.GetString($raw, 74, 64) -eq [System.Text.Encoding]::ASCII.GetString($data, 32, 64))) 'the body is not the plaintext'
   Unprotect-SebFile -Source "$plainF.enc" -Destination "$plainF.back" -Keyring $ring
   Assert ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$plainF.back").Hash) 'decrypting gives back the identical file (multi-chunk)'
   [IO.File]::WriteAllBytes("$encRoot\empty.bak", (New-Object byte[] 0))
@@ -2211,6 +2218,179 @@ try {
   Assert ($msg -like '*key*ImportEncryptionKey*') 'a missing key says which one, and how to get it back'
   $msg = ''; try { Unprotect-SebFile -Source $plainF -Destination "$encRoot\np.out" -Keyring $ring } catch { $msg = $_.Exception.Message }
   Assert ($msg -like '*not an encrypted backup*') 'a plain file handed to decryption is named as such'
+
+  # ---- ENC-1b. SEBENC02: the authenticated context block -------------------------------
+  $ctxLine = Get-SebEncContextLine @{ Host = 'H'; Instance = 'I'; Db = 'APPDB'; PlainName = 'APPDB_20261029-120000.bak'; SidecarHash = '-' }
+  Assert ($ctxLine -ceq 'seb-ctx-v1|H|I|APPDB|APPDB_20261029-120000.bak|-') 'the context line has the exact seb-ctx-v1 shape'
+  $cp = ConvertFrom-SebEncContextLine $ctxLine
+  Assert ($cp.Host -eq 'H' -and $cp.Instance -eq 'I' -and $cp.Db -eq 'APPDB' -and $cp.PlainName -eq 'APPDB_20261029-120000.bak' -and $cp.Sidecar -eq '-') 'the context line parses back to its five fields'
+  foreach ($bad in @('seb-ctx-v1|H|I|APPDB|x', 'seb-ctx-v1|H|I|APPDB|x|-|extra', 'seb-ctx-v2|H|I|APPDB|x|-', '')) {
+    $m = ''; try { [void](ConvertFrom-SebEncContextLine $bad) } catch { $m = $_.Exception.Message }
+    Assert ($m -like '*seb-ctx-v1*5 fields*') "a malformed context line is refused with a clear message ('$bad')"
+  }
+  foreach ($k in @('Host', 'Instance', 'Db', 'PlainName', 'SidecarHash')) {
+    foreach ($ch in @('|', "`n")) {
+      $h = @{ Host = 'H'; Instance = 'I'; Db = 'APPDB'; PlainName = 'x.bak'; SidecarHash = '-' }; $h[$k] = "a${ch}b"
+      $m = ''; try { [void](Get-SebEncContextLine $h) } catch { $m = $_.Exception.Message }
+      Assert ($m -like "*$k*pipe or a line break*") "a $k containing a separator or line break is refused"
+    }
+  }
+  $ctxB = [System.Text.Encoding]::UTF8.GetBytes($ctxLine)
+  Protect-SebFile -Source $plainF -Destination "$plainF.v2" -Key $dek -Context $ctxB
+  $v2 = [IO.File]::ReadAllBytes("$plainF.v2")
+  Assert ([System.Text.Encoding]::ASCII.GetString($v2, 0, 8) -ceq 'SEBENC02') 'a file written with a context is SEBENC02'
+  Assert ((($v2[40] * 256) + $v2[41]) -eq $ctxB.Length) 'ctxLen is a big-endian uint16 at offset 40'
+  Assert ([System.Text.Encoding]::UTF8.GetString($v2, 42, $ctxB.Length) -ceq $ctxLine) 'the context follows ctxLen, in the clear'
+  Assert ($v2.Length -eq ($data.Length + 42 + $ctxB.Length + 32 + (16 - $data.Length % 16))) 'v2 is header + ctxLen + ctx + padded ciphertext + tag'
+  Assert ((Get-SebEncryptedKeyId "$plainF.v2") -eq (Get-SebKeyId $dek)) 'a v2 header names its key'
+  Unprotect-SebFile -Source "$plainF.v2" -Destination "$plainF.v2back" -Keyring $ring -SkipContextCheck
+  Assert ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$plainF.v2back").Hash) 'a multi-chunk v2 file decrypts to the identical bytes (hash match)'
+  # the MAC covers magic | keyId | IV | ctxLen | ctx | ciphertext: an independent recomputation must equal the tag
+  $mk = Get-SebSubKey -Master $dek -Label 'seb-file-mac-v1'
+  $hm = New-Object System.Security.Cryptography.HMACSHA256(, $mk)
+  $recomputed = $hm.ComputeHash($v2, 0, $v2.Length - 32); $hm.Dispose()
+  $tagV2 = New-Object byte[] 32; [Array]::Copy($v2, $v2.Length - 32, $tagV2, 0, 32)
+  Assert (Test-SebFixedTimeEqual $recomputed $tagV2) 'the tag is HMAC-SHA256 over every byte before it, context included'
+  # flip one byte in each authenticated region: all must be refused, and nothing written
+  foreach ($case in @(@('ctx first byte', 42), @('ctx last byte', (42 + $ctxB.Length - 1)), @('ctxLen low byte', 41), @('ctxLen high byte', 40), @('magic', 7), @('keyId', 12), @('IV', 30), @('ciphertext', (42 + $ctxB.Length + 100)))) {
+    $t = [byte[]]$v2.Clone(); $t[$case[1]] = $t[$case[1]] -bxor 0x01
+    [IO.File]::WriteAllBytes("$encRoot\v2t.enc", $t)
+    if (Test-Path "$encRoot\v2t.out") { Remove-Item "$encRoot\v2t.out" -Force }
+    $refused = $false; $m = ''
+    try { Unprotect-SebFile -Source "$encRoot\v2t.enc" -Destination "$encRoot\v2t.out" -Keyring $ring } catch { $refused = $true; $m = $_.Exception.Message }
+    Assert ($refused -and -not (Test-Path "$encRoot\v2t.out")) "a flipped byte in the v2 $($case[0]) is refused and nothing is written ($m)"
+  }
+  $t = [byte[]]$v2.Clone(); $t[41] = $t[41] -bxor 0x01; [IO.File]::WriteAllBytes("$encRoot\v2t.enc", $t)
+  $m = ''; try { Unprotect-SebFile -Source "$encRoot\v2t.enc" -Destination "$encRoot\v2t.out" -Keyring $ring } catch { $m = $_.Exception.Message }
+  Assert ($m -like '*integrity check*') 'a changed ctxLen is caught by the integrity check, not by a decrypt error'
+  # a context swapped for another well-formed one (same length) is the relocation attack: refused
+  $other = [System.Text.Encoding]::UTF8.GetBytes((Get-SebEncContextLine @{ Host = 'X'; Instance = 'I'; Db = 'APPDB'; PlainName = 'APPDB_20261029-120000.bak'; SidecarHash = '-' }))
+  $t = [byte[]]$v2.Clone(); [Array]::Copy($other, 0, $t, 42, $other.Length); [IO.File]::WriteAllBytes("$encRoot\v2t.enc", $t)
+  $m = ''; try { Unprotect-SebFile -Source "$encRoot\v2t.enc" -Destination "$encRoot\v2t.out" -Keyring $ring } catch { $m = $_.Exception.Message }
+  Assert ($m -like '*integrity check*') 'swapping in another valid context block is refused'
+  # the downgrade attack: relabel this v2 file as SEBENC01 so a reader skips the context block. The magic is
+  # inside the MAC, so the stored tag no longer matches and it is refused - the context cannot be stripped by
+  # renaming the format. ASCII '2' (0x32) xor 0x03 -> '1' (0x31), so the 8-byte magic becomes SEBENC01.
+  $t = [byte[]]$v2.Clone(); $t[7] = $t[7] -bxor 0x03
+  Assert ([System.Text.Encoding]::ASCII.GetString($t, 0, 8) -ceq 'SEBENC01') 'the forged magic really reads SEBENC01 (a valid, older magic)'
+  [IO.File]::WriteAllBytes("$encRoot\v2t.enc", $t)
+  if (Test-Path "$encRoot\v2t.out") { Remove-Item "$encRoot\v2t.out" -Force }
+  $m = ''; try { Unprotect-SebFile -Source "$encRoot\v2t.enc" -Destination "$encRoot\v2t.out" -Keyring $ring } catch { $m = $_.Exception.Message }
+  Assert (($m -like '*integrity check*') -and -not (Test-Path "$encRoot\v2t.out")) 'a v2 file relabeled as v1 (SEBENC01) is caught by the MAC, not read without its context'
+  # empty and absent context both stay SEBENC02 and round-trip
+  foreach ($cc in @((New-Object byte[] 0), $null)) {
+    Protect-SebFile -Source $plainF -Destination "$encRoot\e2.enc" -Key $dek -Context $cc
+    $e2 = [IO.File]::ReadAllBytes("$encRoot\e2.enc")
+    Assert ([System.Text.Encoding]::ASCII.GetString($e2, 0, 8) -ceq 'SEBENC02' -and $e2[40] -eq 0 -and $e2[41] -eq 0) 'an empty or absent context is a zero-length SEBENC02 context'
+    Unprotect-SebFile -Source "$encRoot\e2.enc" -Destination "$encRoot\e2.out" -Keyring $ring -SkipContextCheck
+    Assert ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$encRoot\e2.out").Hash) 'an empty-context v2 file round-trips'
+  }
+  Protect-SebFile -Source "$encRoot\empty.bak" -Destination "$encRoot\e3.enc" -Key $dek -Context $ctxB
+  Unprotect-SebFile -Source "$encRoot\e3.enc" -Destination "$encRoot\e3.out" -Keyring $ring -SkipContextCheck
+  Assert ((Get-Item "$encRoot\e3.out").Length -eq 0) 'an empty plaintext with a context round-trips'
+  # a context longer than 255 bytes exercises the big-endian HIGH byte of ctxLen at offset 40
+  $longCtx = [System.Text.Encoding]::UTF8.GetBytes((Get-SebEncContextLine @{ Host = 'H'; Instance = 'I'; Db = 'APPDB'; PlainName = ('A' * 300 + '.bak'); SidecarHash = '-' }))
+  Assert ($longCtx.Length -gt 255) 'the long context really exceeds one length byte'
+  Protect-SebFile -Source $plainF -Destination "$encRoot\lc.enc" -Key $dek -Context $longCtx
+  $lc = [IO.File]::ReadAllBytes("$encRoot\lc.enc")
+  Assert (($lc[40] -ne 0) -and (((($lc[40] * 256) + $lc[41])) -eq $longCtx.Length)) 'ctxLen high byte carries the length past 255'
+  Unprotect-SebFile -Source "$encRoot\lc.enc" -Destination "$encRoot\lc.out" -Keyring $ring -SkipContextCheck
+  Assert ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$encRoot\lc.out").Hash) 'a v2 file with a >255-byte context round-trips'
+  # v1 back-compat: build a SEBENC01 file by hand (the layout older versions wrote) and read it
+  $v1Enc = Get-SebSubKey -Master $dek -Label 'seb-file-enc-v1'
+  $aes1 = [System.Security.Cryptography.Aes]::Create(); $aes1.KeySize = 256; $aes1.Mode = 'CBC'; $aes1.Padding = 'PKCS7'; $aes1.Key = $v1Enc; $aes1.GenerateIV()
+  $ct1 = $aes1.CreateEncryptor().TransformFinalBlock($data, 0, $data.Length)
+  $v1Body = [byte[]]([System.Text.Encoding]::ASCII.GetBytes('SEBENC01' + (Get-SebKeyId $dek)) + $aes1.IV + $ct1)
+  $hm = New-Object System.Security.Cryptography.HMACSHA256(, $mk); $v1Tag = $hm.ComputeHash($v1Body); $hm.Dispose(); $aes1.Dispose()
+  [IO.File]::WriteAllBytes("$encRoot\legacy.enc", [byte[]]($v1Body + $v1Tag))
+  Assert ((Get-SebEncryptedKeyId "$encRoot\legacy.enc") -eq (Get-SebKeyId $dek)) 'Get-SebEncryptedKeyId still reads a v1 header'
+  Unprotect-SebFile -Source "$encRoot\legacy.enc" -Destination "$encRoot\legacy.out" -Keyring $ring
+  Assert ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$encRoot\legacy.out").Hash) 'a SEBENC01 file still decrypts to the identical bytes'
+  foreach ($at in @(12, 45, 5000)) {
+    $t = [IO.File]::ReadAllBytes("$encRoot\legacy.enc"); $t[$at] = $t[$at] -bxor 0x40; [IO.File]::WriteAllBytes("$encRoot\legacyt.enc", $t)
+    $refused = $false; try { Unprotect-SebFile -Source "$encRoot\legacyt.enc" -Destination "$encRoot\legacyt.out" -Keyring $ring } catch { $refused = $true }
+    Assert ($refused -and -not (Test-Path "$encRoot\legacyt.out")) "a tampered SEBENC01 file (byte $at) is still refused"
+  }
+
+  # ---- ENC-1c. restore cross-check: the context must say where the file really is ----------
+  $share = Join-Path $encRoot 'share'
+  $slotDir = Join-Path $share 'H\I\APPDB\hourly'
+  [void](New-Item -ItemType Directory -Path $slotDir -Force)
+  $encPath = Join-Path $slotDir 'APPDB_20261029-120000.bak.enc'
+  $metaPath = Get-SebSidecarName $encPath
+  [IO.File]::WriteAllBytes($metaPath, [System.Text.Encoding]::ASCII.GetBytes('{"Hash":"abc"}'))
+  $metaHash = Get-SebSha256Hex ([IO.File]::ReadAllBytes($metaPath))
+  $ctxS = [System.Text.Encoding]::UTF8.GetBytes((Get-SebEncContextLine @{ Host = 'H'; Instance = 'I'; Db = 'APPDB'; PlainName = 'APPDB_20261029-120000.bak'; SidecarHash = $metaHash }))
+  Protect-SebFile -Source $plainF -Destination $encPath -Key $dek -Context $ctxS
+  $exp = @{ Host = 'H'; Instance = 'I'; Db = 'APPDB' }
+  Unprotect-SebFile -Source $encPath -Destination "$encRoot\ok.out" -Keyring $ring -Expected $exp
+  Assert ((Test-Path "$encRoot\ok.out") -and ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$encRoot\ok.out").Hash)) 'a v2 file whose context matches its slot restores'
+  foreach ($bad in @(@{ Host = 'H'; Instance = 'I'; Db = 'OTHERDB' }, @{ Host = 'H'; Instance = 'OTHERI'; Db = 'APPDB' }, @{ Host = 'OTHERH'; Instance = 'I'; Db = 'APPDB' })) {
+    $ref = $false; $m = ''
+    try { Unprotect-SebFile -Source $encPath -Destination "$encRoot\bad.out" -Keyring $ring -Expected $bad } catch { $ref = $true; $m = $_.Exception.Message }
+    Assert ($ref -and -not (Test-Path "$encRoot\bad.out")) "a relocated v2 file (wrong slot $($bad.Host)/$($bad.Instance)/$($bad.Db)) is refused and nothing is written ($m)"
+  }
+  # $Expected = $null: slot not checked, but name + sidecar still are
+  Unprotect-SebFile -Source $encPath -Destination "$encRoot\nullexp.out" -Keyring $ring
+  Assert (Test-Path "$encRoot\nullexp.out") 'with no expected slot a file whose name and sidecar match still restores'
+  # renamed file: the plain name in the context no longer matches
+  $renamed = Join-Path $slotDir 'APPDB_20261029-130000.bak.enc'
+  Copy-Item $encPath $renamed; Copy-Item $metaPath (Get-SebSidecarName $renamed)
+  $ref = $false; try { Unprotect-SebFile -Source $renamed -Destination "$encRoot\rn.out" -Keyring $ring -Expected $exp } catch { $ref = $true }
+  Assert ($ref -and -not (Test-Path "$encRoot\rn.out")) 'a renamed v2 file is refused (plain name mismatch)'
+  $ref = $false; try { Unprotect-SebFile -Source $renamed -Destination "$encRoot\rn2.out" -Keyring $ring } catch { $ref = $true }
+  Assert ($ref -and -not (Test-Path "$encRoot\rn2.out")) 'a renamed v2 file is refused even with no expected slot'
+  # a .zip.enc strips both suffixes
+  $zEnc = Join-Path $slotDir 'APPDB_20261029-120000.bak.zip.enc'
+  Protect-SebFile -Source $plainF -Destination $zEnc -Key $dek -Context $ctxS
+  [IO.File]::WriteAllBytes((Get-SebSidecarName $zEnc), [IO.File]::ReadAllBytes($metaPath))
+  Unprotect-SebFile -Source $zEnc -Destination "$encRoot\z.out" -Keyring $ring -Expected $exp
+  Assert (Test-Path "$encRoot\z.out") 'a .bak.zip.enc whose context names the .bak restores (.enc then .zip stripped)'
+  # sidecar substituted -> refuse
+  [IO.File]::WriteAllBytes($metaPath, [System.Text.Encoding]::ASCII.GetBytes('{"Hash":"EVIL"}'))
+  $ref = $false; try { Unprotect-SebFile -Source $encPath -Destination "$encRoot\sw.out" -Keyring $ring -Expected $exp } catch { $ref = $true }
+  Assert ($ref -and -not (Test-Path "$encRoot\sw.out")) 'a v2 file whose sidecar was substituted is refused'
+  # sidecar deleted -> refuse
+  Remove-Item $metaPath -Force
+  $ref = $false; try { Unprotect-SebFile -Source $encPath -Destination "$encRoot\ns.out" -Keyring $ring -Expected $exp } catch { $ref = $true }
+  Assert ($ref -and -not (Test-Path "$encRoot\ns.out")) 'a v2 file whose bound sidecar is missing is refused'
+  $ref = $false; try { Unprotect-SebFile -Source $encPath -Destination "$encRoot\ns2.out" -Keyring $ring } catch { $ref = $true }
+  Assert ($ref -and -not (Test-Path "$encRoot\ns2.out")) 'a missing bound sidecar is refused even with no expected slot'
+  # a v1 file ignores -Expected entirely
+  Unprotect-SebFile -Source "$encRoot\legacy.enc" -Destination "$encRoot\legacy2.out" -Keyring $ring -Expected @{ Host = 'Z'; Instance = 'Z'; Db = 'Z' }
+  Assert (Test-Path "$encRoot\legacy2.out") 'a v1 file ignores -Expected (it carries no context)'
+  # the slot discriminator
+  $slot = Resolve-SebExpectedFromPath -Path "$share\H\I\APPDB\hourly\APPDB_20261029-120000.bak.enc" -SharePath $share
+  Assert ($slot.Db -eq 'APPDB' -and $slot.Host -eq 'H' -and $slot.Instance -eq 'I') 'a file under the share layout resolves to its slot'
+  foreach ($k in @('hourly', 'daily', 'diff', 'log')) {
+    Assert ($null -ne (Resolve-SebExpectedFromPath -Path "$share\H\I\APPDB\$k\x.bak" -SharePath "$share\")) "kind $k is a valid slot (trailing slash on the share tolerated)"
+  }
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$encRoot\loose\x.bak.enc" -SharePath $share)) 'a file outside the share layout resolves to no slot (lone)'
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\H\I\APPDB\other\x.bak.enc" -SharePath $share)) 'an unknown KIND folder resolves to no slot'
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\deep\H\I\APPDB\hourly\x.bak.enc" -SharePath $share)) 'a deeper path is not mistaken for a slot (no parent-walk)'
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\H\I\hourly\x.bak.enc" -SharePath $share)) 'a path one level short is not a slot'
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\H\I\APPDB\hourly\..\..\x.bak" -SharePath $share)) 'a dot-dot path is not a slot'
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\H\I\..\hourly\x.bak.enc" -SharePath $share)) 'a dot-dot at the database position is caught by the dot-dot guard, not just by the segment count (exactly 5 segments)'
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "${share}X\H\I\APPDB\hourly\x.bak" -SharePath $share)) 'a sibling folder sharing the share name prefix is not under the share'
+  Assert ($null -eq (Resolve-SebExpectedFromPath -Path "$share\H\I\APPDB\hourly\x.bak" -SharePath '')) 'no share path resolves to no slot'
+  # the REAL restore path: Resolve-SebRestoreSource derives the slot from the path and enforces it
+  [IO.File]::WriteAllBytes($metaPath, [System.Text.Encoding]::ASCII.GetBytes('{"Hash":"abc"}'))
+  $stage = Join-Path $encRoot 'stage'
+  $okSrc = Resolve-SebRestoreSource -File $encPath -StagingDir $stage -Keyring $ring -SharePath $share
+  Assert ((Test-Path $okSrc) -and ((Get-FileHash $plainF).Hash -eq (Get-FileHash $okSrc).Hash)) 'Resolve-SebRestoreSource restores a file that sits in its own slot'
+  $wrongDir = Join-Path $share 'H\I\OTHERDB\hourly'
+  [void](New-Item -ItemType Directory -Path $wrongDir -Force)
+  $moved = Join-Path $wrongDir 'APPDB_20261029-120000.bak.enc'
+  Copy-Item $encPath $moved; Copy-Item $metaPath (Get-SebSidecarName $moved)
+  $stage2 = Join-Path $encRoot 'stage2'
+  $ref = $false; try { [void](Resolve-SebRestoreSource -File $moved -StagingDir $stage2 -Keyring $ring -SharePath $share) } catch { $ref = $true }
+  Assert ($ref -and -not (Test-Path (Join-Path $stage2 'APPDB_20261029-120000.bak'))) 'Resolve-SebRestoreSource refuses a v2 file moved into another database slot, and writes nothing'
+  # an empty-context v2 file (written before context binding was wired in) restores through the ENFORCING
+  # path - no -SkipContextCheck - because ctxLen 0 is MAC-covered and there is nothing to verify. It must
+  # not be refused: every production backup is empty-context until the encrypt side binds it.
+  Protect-SebFile -Source $plainF -Destination "$encRoot\noctx.enc" -Key $dek
+  Unprotect-SebFile -Source "$encRoot\noctx.enc" -Destination "$encRoot\noctx.out" -Keyring $ring
+  Assert ((Test-Path "$encRoot\noctx.out") -and ((Get-FileHash $plainF).Hash -eq (Get-FileHash "$encRoot\noctx.out").Hash)) 'an empty-context v2 file restores through the enforcing path (interim pre-binding state), not refused'
 
   # ---- ENC-2. escrow and recovery key -------------------------------------------------
   $rk = New-SebRandomBytes 32
@@ -2568,6 +2748,154 @@ try {
     Remove-Item -LiteralPath $stage -Recurse -Force
   }
 
+  # ---- ENC-3b. a published backup carries a bound context (host/instance/db/name + sidecar hash) ----
+  foreach ($zip in @($false, $true)) {
+    $bind = Join-Path $encRoot ('bind-' + [Guid]::NewGuid().ToString('N')); [void](New-Item -ItemType Directory -Path $bind)
+    $bStage = Join-Path $bind 'stage'; [void](New-Item -ItemType Directory -Path $bStage)
+    $bPlainName = 'APPDB_20261029-120000.bak'
+    $bsp = Join-Path $bStage $bPlainName; Copy-Item $plainF $bsp
+    $bset = @(Get-SebPublishSet -Connection $null -StagedPlain $bsp -PlainName $bPlainName -Kind 'full' -Compress $zip -Encrypt $true -EncryptKey $dek -HeaderReader $reader -HostName 'H' -InstanceLabel 'I' -Database 'APPDB' -PlainBackupName $bPlainName)
+    $bShare = Join-Path $bind 'share'; $bDir = Join-Path $bShare 'H\I\APPDB\hourly'; [void](New-Item -ItemType Directory -Path $bDir -Force)
+    foreach ($a in $bset) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $bDir $a.Name) }
+    $bEnc = Join-Path $bDir $bset[0].Name; $bMeta = Join-Path $bDir $bset[1].Name
+    $bOut = Join-Path $bind 'out.bin'
+    $wrong = $false; try { Unprotect-SebFile -Source $bEnc -Destination $bOut -Keyring $ring -Expected @{ Host = 'H'; Instance = 'I'; Db = 'OTHERDB' } } catch { $wrong = $true }
+    Assert $wrong "zip=$zip a published backup is REFUSED when restored as another database's slot"
+    $wrongH = $false; try { Unprotect-SebFile -Source $bEnc -Destination $bOut -Keyring $ring -Expected @{ Host = 'X'; Instance = 'I'; Db = 'APPDB' } } catch { $wrongH = $true }
+    Assert $wrongH '  and as another host'
+    Unprotect-SebFile -Source $bEnc -Destination $bOut -Keyring $ring -Expected @{ Host = 'H'; Instance = 'I'; Db = 'APPDB' }
+    Assert (Test-Path -LiteralPath $bOut) '  and restores through its own slot'
+    Remove-Item -LiteralPath $bOut -Force
+    $viaShare = Resolve-SebRestoreSource -File $bEnc -StagingDir (Join-Path $bind 'rs') -Keyring $ring -SharePath $bShare
+    Assert (Test-Path -LiteralPath $viaShare) '  and resolves through the real share layout (names match what the restore side derives)'
+    $sideBytes = [IO.File]::ReadAllBytes($bMeta)
+    $rawEnc = [IO.File]::ReadAllBytes($bEnc)
+    $ctxLen = ([int]$rawEnc[40] * 256) + [int]$rawEnc[41]
+    Assert ($ctxLen -gt 0) '  and the context is not empty'
+    $ctxText = [System.Text.Encoding]::UTF8.GetString($rawEnc, 42, $ctxLen)
+    Assert ($ctxText -ceq ('seb-ctx-v1|H|I|APPDB|' + $bPlainName + '|' + (Get-SebSha256Hex $sideBytes))) '  and binds host, instance, db, plain name and the hash of the exact sidecar bytes on disk'
+    [IO.File]::WriteAllBytes($bMeta, [byte[]]($sideBytes + [byte[]]@(32)))
+    $subst = $false; try { [void](Resolve-SebRestoreSource -File $bEnc -StagingDir (Join-Path $bind 'rs2') -Keyring $ring -SharePath $bShare) } catch { $subst = $true }
+    Assert $subst '  and a substituted sidecar is refused'
+    Remove-Item -LiteralPath $bind -Recurse -Force
+  }
+
+  # ---- ENC-3c. (whole-branch review C1) a non-ASCII database name round-trips end to end ----
+  $uDb = 'Caf' + [string][char]0x00E9
+  $uHost = 'H' + [string][char]0x0645
+  $uShare = Join-Path $encRoot ('uni-' + [Guid]::NewGuid().ToString('N'))
+  $uStage = Join-Path $uShare '_stage'; [void](New-Item -ItemType Directory -Path $uStage -Force)
+  $uPlainName = $uDb + '_20261029-120000.bak'
+  $usp = Join-Path $uStage $uPlainName; Copy-Item $plainF $usp
+  $uset = @(Get-SebPublishSet -Connection $null -StagedPlain $usp -PlainName $uPlainName -Kind 'full' -Compress $false -Encrypt $true -EncryptKey $dek -HeaderReader $reader -HostName $uHost -InstanceLabel 'I' -Database $uDb -PlainBackupName $uPlainName)
+  $uDir = Join-Path $uShare ((Get-SebSafeName $uHost) + '\I\' + (Get-SebSafeName $uDb) + '\hourly'); [void](New-Item -ItemType Directory -Path $uDir -Force)
+  foreach ($a in $uset) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $uDir $a.Name) }
+  $uEnc = Join-Path $uDir $uset[0].Name
+  $uRaw = [IO.File]::ReadAllBytes($uEnc)
+  $uCtx = [System.Text.Encoding]::UTF8.GetString($uRaw, 42, (([int]$uRaw[40] * 256) + [int]$uRaw[41]))
+  Assert ($uCtx.Contains($uDb) -and $uCtx.Contains($uHost)) 'the bound context carries the non-ASCII names intact (UTF-8, not ASCII question marks)'
+  $uBack = Resolve-SebRestoreSource -File $uEnc -StagingDir (Join-Path $uShare 'rs') -Keyring $ring -SharePath $uShare -Established $true
+  Assert ((Get-FileHash -LiteralPath $uBack).Hash -eq (Get-FileHash $plainF).Hash) 'an encrypted backup of a non-ASCII-named database restores to the identical bytes through its real slot'
+  $uMsg = ''; try { Unprotect-SebFile -Source $uEnc -Destination (Join-Path $uShare 'o2.bin') -Keyring $ring -Expected @{ Host = (Get-SebSafeName $uHost); Instance = 'I'; Db = 'Cafe' } } catch { $uMsg = $_.Exception.Message }
+  Assert ($uMsg -like '*moved or substituted*') 'and a plain-ASCII look-alike database slot is still refused'
+
+  # ---- ENC-3d. (whole-branch review I1) under the share but outside the 5-segment slot is refused ----
+  $iShare = Join-Path $encRoot ('i1-' + [Guid]::NewGuid().ToString('N'))
+  $iStage = Join-Path $iShare '_stage'; [void](New-Item -ItemType Directory -Path $iStage -Force)
+  $iName = 'APPDB_20261029-120000.bak'
+  $isp = Join-Path $iStage $iName; Copy-Item $plainF $isp
+  $iset = @(Get-SebPublishSet -Connection $null -StagedPlain $isp -PlainName $iName -Kind 'full' -Compress $false -Encrypt $true -EncryptKey $dek -HeaderReader $reader -HostName 'H' -InstanceLabel 'I' -Database 'APPDB' -PlainBackupName $iName)
+  $iGood = Join-Path $iShare 'H\I\APPDB\hourly'; [void](New-Item -ItemType Directory -Path $iGood -Force)
+  foreach ($a in $iset) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $iGood $a.Name) }
+  $iOk = Resolve-SebRestoreSource -File (Join-Path $iGood $iset[0].Name) -StagingDir (Join-Path $iShare 'rs-ok') -Keyring $ring -SharePath $iShare -Established $true
+  Assert ((Get-FileHash -LiteralPath $iOk).Hash -eq (Get-FileHash $plainF).Hash) 'a valid 5-segment slot still restores when established'
+  foreach ($bad in @('B\I\x', 'B\I\APPDB\hourly\extra', 'B\I\APPDB\other')) {
+    $badDir = Join-Path $iShare $bad; [void](New-Item -ItemType Directory -Path $badDir -Force)
+    foreach ($a in $iset) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $badDir $a.Name) }
+    $badStage = Join-Path $iShare ('rs-' + [Guid]::NewGuid().ToString('N'))
+    $badMsg = ''; try { [void](Resolve-SebRestoreSource -File (Join-Path $badDir $iset[0].Name) -StagingDir $badStage -Keyring $ring -SharePath $iShare -Established $true) } catch { $badMsg = $_.Exception.Message }
+    Assert ($badMsg -like '*under the backup share but not in a recognized*slot*') "a bound file at '$bad' (under the share, outside the slot layout) is refused when established"
+    Assert (-not (Test-Path -LiteralPath (Join-Path $badStage $iName))) '  and nothing was staged'
+  }
+  $lone = Join-Path $encRoot ('lone-' + [Guid]::NewGuid().ToString('N')); [void](New-Item -ItemType Directory -Path $lone -Force)
+  foreach ($a in $iset) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $lone $a.Name) }
+  $loneOut = Resolve-SebRestoreSource -File (Join-Path $lone $iset[0].Name) -StagingDir (Join-Path $lone 'rs') -Keyring $ring -SharePath $iShare -Established $true
+  Assert ((Get-FileHash -LiteralPath $loneOut).Hash -eq (Get-FileHash $plainF).Hash) 'a genuinely lone file outside the share still restores (name + sidecar only)'
+  # (re-review minor) the out-of-layout refusal must NOT be coupled to the refuse-unencrypted toggle: a relocated
+  # .enc under the share is still a relocation when EncryptBackups is Off-with-key-kept (-Established $false). The
+  # name+sidecar fallback would otherwise pass (both are copied), so only the out-of-layout check can refuse it.
+  $iTog = Join-Path $iShare 'scratch'; [void](New-Item -ItemType Directory -Path $iTog -Force)
+  foreach ($a in $iset) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $iTog $a.Name) }
+  $iTogStage = Join-Path $iShare ('rs-tog-' + [Guid]::NewGuid().ToString('N'))
+  $togMsg = ''; try { [void](Resolve-SebRestoreSource -File (Join-Path $iTog $iset[0].Name) -StagingDir $iTogStage -Keyring $ring -SharePath $iShare -Established $false) } catch { $togMsg = $_.Exception.Message }
+  Assert ($togMsg -like '*under the backup share but not in a recognized*slot*') 'a relocated .enc under the share is refused even with -Established $false (out-of-layout check is not coupled to the toggle)'
+  Assert (-not (Test-Path -LiteralPath (Join-Path $iTogStage $iName))) '  and nothing was staged'
+
+  # ---- ENC-3e. (whole-branch review I3) the whole chain is verified BEFORE the first RESTORE ----
+  $vShare = Join-Path $encRoot ('i3-' + [Guid]::NewGuid().ToString('N'))
+  $vStage = Join-Path $vShare '_stage'; [void](New-Item -ItemType Directory -Path $vStage -Force)
+  $vFullName = 'APPDB_20261029-120000.bak'; $vLogName = 'APPDB_20261029-130000.trn'
+  $vfp = Join-Path $vStage $vFullName; Copy-Item $plainF $vfp
+  $vlp = Join-Path $vStage $vLogName; Copy-Item $plainF $vlp
+  $vFullSet = @(Get-SebPublishSet -Connection $null -StagedPlain $vfp -PlainName $vFullName -Kind 'full' -Compress $false -Encrypt $true -EncryptKey $dek -HeaderReader $reader -HostName 'H' -InstanceLabel 'I' -Database 'APPDB' -PlainBackupName $vFullName)
+  $vLogSet = @(Get-SebPublishSet -Connection $null -StagedPlain $vlp -PlainName $vLogName -Kind 'log' -Compress $false -Encrypt $true -EncryptKey $dek -HeaderReader $reader -HostName 'H' -InstanceLabel 'I' -Database 'APPDB' -PlainBackupName $vLogName)
+  $vGoodFull = Join-Path $vShare 'H\I\APPDB\hourly'; [void](New-Item -ItemType Directory -Path $vGoodFull -Force)
+  foreach ($a in $vFullSet) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $vGoodFull $a.Name) }
+  $vGoodLog = Join-Path $vShare 'H\I\APPDB\log'; [void](New-Item -ItemType Directory -Path $vGoodLog -Force)
+  foreach ($a in $vLogSet) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $vGoodLog $a.Name) }
+  $vMoved = Join-Path $vShare 'H\I\OTHERDB\log'; [void](New-Item -ItemType Directory -Path $vMoved -Force)
+  foreach ($a in $vLogSet) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $vMoved $a.Name) }
+  $vFullEnc = Join-Path $vGoodFull $vFullSet[0].Name
+  $vLogEnc = Join-Path $vGoodLog $vLogSet[0].Name
+  $vMovedEnc = Join-Path $vMoved $vLogSet[0].Name
+  $vExp = @{ Host = 'H'; Instance = 'I'; Db = 'APPDB' }
+
+  # -VerifyOnly: MAC + context, no output file.
+  $vOut = Join-Path $vShare 'verifyonly.out'
+  Unprotect-SebFile -Source $vFullEnc -Destination $vOut -Keyring $ring -Expected $vExp -VerifyOnly
+  Assert (-not (Test-Path -LiteralPath $vOut)) '-VerifyOnly on a valid file succeeds and writes no output file'
+  Unprotect-SebFile -Source $vFullEnc -Destination '' -Keyring $ring -Expected $vExp -VerifyOnly
+  Assert $true '-VerifyOnly needs no destination'
+  $vm = ''; try { Unprotect-SebFile -Source $vMovedEnc -Destination $vOut -Keyring $ring -Expected @{ Host = 'H'; Instance = 'I'; Db = 'OTHERDB' } -VerifyOnly } catch { $vm = $_.Exception.Message }
+  Assert ($vm -like '*moved or substituted*' -and -not (Test-Path -LiteralPath $vOut)) '-VerifyOnly refuses a relocated file (context check), with no output'
+  $vTam = Join-Path $vShare 'tampered.bak.enc'
+  $vb = [IO.File]::ReadAllBytes($vFullEnc); $vb[$vb.Length - 40] = [byte]($vb[$vb.Length - 40] -bxor 1); [IO.File]::WriteAllBytes($vTam, $vb)
+  $vm = ''; try { Unprotect-SebFile -Source $vTam -Destination $vOut -Keyring $ring -VerifyOnly } catch { $vm = $_.Exception.Message }
+  Assert ($vm -like '*integrity check*' -and -not (Test-Path -LiteralPath $vOut)) '-VerifyOnly refuses a MAC-tampered file, with no output'
+
+  # Invoke-SebRestoreSteps against a spy: record every SQL statement, restore nothing.
+  $vSaved = @{}
+  foreach ($n in @('Read-SebKeyring', 'Get-SebSqlServiceAccount', 'Get-SebRestoreInspect', 'Invoke-SebSqlNonQuery')) { $vSaved[$n] = (Get-Item "function:$n").ScriptBlock }
+  $script:vSql = New-Object System.Collections.ArrayList
+  try {
+    function Read-SebKeyring { return $ring }
+    function Get-SebSqlServiceAccount { param($Connection) return '' }
+    function Get-SebRestoreInspect { param($Connection, [string]$Path) return [pscustomobject]@{ Readable = $true; ReadReason = ''; Files = @([pscustomobject]@{ LogicalName = 'a'; Type = 'D'; SizeBytes = 1; PhysicalName = 'x' }) } }
+    function Invoke-SebSqlNonQuery { param($Connection, [string]$Sql) [void]$script:vSql.Add($Sql) }
+    $stepsOf = { param($l) @([pscustomobject]@{ Kind = 'full'; File = $vFullEnc; Recovery = $false; StopAt = $null }, [pscustomobject]@{ Kind = 'log'; File = $l; Recovery = $true; StopAt = $null }) }
+    $vwork = Join-Path $vShare 'work'; [void](New-Item -ItemType Directory -Path $vwork -Force)
+    $runSteps = { param($l) Invoke-SebRestoreSteps -Connection $null -Steps (& $stepsOf $l) -RestoreAs 'Scratch' -DataDir $vwork -LogDir $vwork -WorkDir $vwork -SharePath $vShare -Established $true }
+
+    $script:vSql.Clear()
+    [void](& $runSteps $vLogEnc)
+    $okRestores = @($script:vSql | Where-Object { $_ -like 'RESTORE *' }).Count
+    Assert ($okRestores -eq 2) "an all-valid chain still restores both steps (got $okRestores RESTORE statement(s))"
+
+    $script:vSql.Clear()
+    $vm = ''; try { [void](& $runSteps $vMovedEnc) } catch { $vm = $_.Exception.Message }
+    Assert ($vm -like '*moved or substituted*') 'a chain whose LATER step is a relocated log is refused'
+    $badRestores = @($script:vSql | Where-Object { $_ -like 'RESTORE *' }).Count
+    Assert ($badRestores -eq 0) "and NO RESTORE was issued before the refusal (got $badRestores) - the full step did not run first"
+
+    $vTamLog = Join-Path $vGoodLog 'APPDB_20261029-140000.trn.enc'
+    $lb = [IO.File]::ReadAllBytes($vLogEnc); $lb[$lb.Length - 40] = [byte]($lb[$lb.Length - 40] -bxor 1); [IO.File]::WriteAllBytes($vTamLog, $lb)
+    $script:vSql.Clear()
+    $vm = ''; try { [void](& $runSteps $vTamLog) } catch { $vm = $_.Exception.Message }
+    Assert ($vm -like '*integrity check*' -and @($script:vSql | Where-Object { $_ -like 'RESTORE *' }).Count -eq 0) 'a MAC-tampered later step is refused with zero RESTORE issued'
+  }
+  finally {
+    foreach ($n in $vSaved.Keys) { Set-Item -Path "function:script:$n" -Value $vSaved[$n] }
+  }
   # ---- ENC-4. names with .enc are backups everywhere ----------------------------------
   Assert ((Get-SebStampFromName -Name 'db_20260925-013000.trn.zip.enc' -Fallback ([datetime]'2000-01-01')) -eq [datetime]'2026-09-25 01:30:00') 'the stamp is read through .zip.enc'
   $fd = Join-Path $encRoot 'facts'; [void](New-Item -ItemType Directory -Path $fd)
@@ -2625,6 +2953,38 @@ try {
     $pfAt = $pfBody.IndexOf('Assert-SebDotNet'); $pfKeyAt = $pfBody.IndexOf($pfCase[1])
     Assert ($pfAt -ge 0 -and $pfAt -lt $pfKeyAt) "-$($pfCase[0]) runs the preflight before it touches a key"
   }
+
+  # --- hardening Task 10: the recovery key leaves via a DPAPI CurrentUser out-file, not stdout ---
+  Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
+  $rkFake = 'ABCD1234-FAKE-KEY0-TEST-0000-1111'
+  $rkPath = "$encRoot\rk.bin"
+  Protect-SebCurrentUserJson @{ RecoveryKey = $rkFake } $rkPath
+  $rkRaw = [IO.File]::ReadAllText($rkPath)
+  Assert ($rkRaw -notmatch 'ABCD1234') 'hardening T10: the recovery-key out-file is not plaintext'
+  $rkBack = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($rkRaw.Trim()), $null, 'CurrentUser'))
+  Assert ($rkBack -match 'ABCD1234') 'hardening T10: it round-trips under DPAPI CurrentUser with no entropy'
+  Assert ((($rkBack | ConvertFrom-Json).RecoveryKey) -ceq $rkFake) 'hardening T10: the blob is a flat JSON object with a RecoveryKey field'
+  Remove-Item -LiteralPath $rkPath -Force
+  Write-SebRecoveryKeyFile -RecoveryText $rkFake -OutFile $rkPath
+  $rkOut = Write-SebRecoveryKeyOutput -RecoveryText $rkFake -KeyId 'k1' -OnShare $true -OutFile $rkPath 6>&1 | Out-String
+  Assert ($rkOut -notmatch 'ABCD1234') 'hardening T10: with -RecoveryKeyOutFile the key is on neither stdout nor the JSON result'
+  Assert ($rkOut -match '"Ok":true' -and $rkOut -match '"KeyId":"k1"' -and $rkOut -notmatch 'RecoveryKey') 'hardening T10: the JSON result is still emitted, without a RecoveryKey field'
+  $rkBack2 = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String(([IO.File]::ReadAllText($rkPath)).Trim()), $null, 'CurrentUser'))
+  Assert ($rkBack2 -match 'ABCD1234') 'hardening T10: the out-file written by the setup output holds the key'
+  $rkOut = Write-SebRecoveryKeyOutput -RecoveryText $rkFake -KeyId 'k1' -OnShare $true -OutFile '' 6>&1 | Out-String
+  Assert ($rkOut -match 'ABCD1234-FAKE' -and $rkOut -match '"RecoveryKey"') 'hardening T10: without the parameter the console path is unchanged (key printed and in the JSON)'
+  $rkBody = (($pfClauses | Where-Object { $_.Item1.Extent.Text -eq '$SetupEncryption' } | Select-Object -First 1).Item2.Extent.Text)
+  Assert ($rkBody -match 'Write-SebRecoveryKeyOutput' -and $rkBody -match '-OutFile \$RecoveryKeyOutFile') 'hardening T10: the -SetupEncryption handler (and so -RotateKey) routes through the out-file branch'
+  $rkThrew = ''
+  try { Write-SebRecoveryKeyFile -RecoveryText $rkFake -OutFile "$encRoot\no-such-dir\rk.bin" } catch { $rkThrew = $_.Exception.Message }
+  Assert ($rkThrew -like 'could not write/verify the recovery-key out-file*') 'hardening T10 fix: a missing parent folder fails early with a clear error'
+  $rkClause = ($pfClauses | Where-Object { $_.Item1.Extent.Text -eq '$SetupEncryption' } | Select-Object -First 1).Item2
+  $rkNames = @($rkClause.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { @{ N = $_.GetCommandName(); O = $_.Extent.StartOffset } })
+  $rkWriteAt = ($rkNames | Where-Object { $_.N -eq 'Write-SebRecoveryKeyFile' } | Select-Object -First 1).O
+  $rkRingAt = ($rkNames | Where-Object { $_.N -eq 'Write-SebKeyring' } | Select-Object -First 1).O
+  $rkEscAt = ($rkNames | Where-Object { $_.N -eq 'Write-SebEscrowFile' } | Select-Object -First 1).O
+  $rkCfgAt = ($rkNames | Where-Object { $_.N -eq 'Write-SebConfig' } | Select-Object -First 1).O
+  Assert ($null -ne $rkWriteAt -and $rkWriteAt -lt $rkRingAt -and $rkWriteAt -lt $rkEscAt -and $rkWriteAt -lt $rkCfgAt) 'hardening T10 fix: in -SetupEncryption the out-file is written and verified BEFORE keyring, escrow and config are persisted'
 }
 finally { Remove-Item -LiteralPath $encRoot -Recurse -Force -ErrorAction SilentlyContinue }
 
@@ -2805,4 +3165,125 @@ foreach ($job in @('--configure-alerts', '--test-alert', '--clear-alerts', '--te
   Assert ($appSrc -match [regex]::Escape('"' + $job + '"')) "App.cs handles the $job job"
 }
 
+# --- T7: encryption-established is readable unelevated from public.json ---
+$t7Dir = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-t7-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $t7Dir -Force | Out-Null
+$t7Saved = $script:SebConfigDir
+try {
+  $script:SebConfigDir = $t7Dir
+  $pub = Get-SebPublicPath
+  (@{ DataSource = 'fake-inst'; SharePath = 'C:\fake\share'; EncryptBackups = $true; ActiveKeyId = 'abcd0000abcd0000' } | ConvertTo-Json) | Set-Content -LiteralPath $pub -Encoding ASCII
+  $cfgP = Get-SebConfigPath
+  if (Test-Path -LiteralPath $cfgP) { Remove-Item -LiteralPath $cfgP -Force }
+  $ctx7 = Read-SebRestoreContext
+  Assert ($ctx7.ActiveKeyId -eq 'abcd0000abcd0000') 'the restore context surfaces ActiveKeyId from public.json (unelevated)'
+  Assert ($ctx7.EncryptBackups -eq $true) 'the restore context surfaces EncryptBackups from public.json'
+  Assert (Test-SebEncryptionEstablished $ctx7) 'that context reads as established'
+  (@{ DataSource = 'fake-inst'; SharePath = 'C:\fake\share'; EncryptBackups = $false } | ConvertTo-Json) | Set-Content -LiteralPath $pub -Encoding ASCII
+  $ctx8 = Read-SebRestoreContext
+  Assert ($ctx8.EncryptBackups -eq $false -and $ctx8.ActiveKeyId -eq '') 'absent key / false flag default to off and empty'
+  Assert (-not (Test-SebEncryptionEstablished $ctx8)) 'a never-encrypted instance reads as not established'
+  Assert (Test-SebEncryptionEstablished ([pscustomobject]@{ EncryptBackups = $false; ActiveKeyId = 'k1' })) 'a key id alone counts as established'
+  Assert (Test-SebEncryptionEstablished ([pscustomobject]@{ EncryptBackups = $true; ActiveKeyId = '' })) 'the flag alone counts as established'
+  Assert (-not (Test-SebEncryptionEstablished $null)) 'a null context is not established'
+}
+finally { $script:SebConfigDir = $t7Saved; Remove-Item -LiteralPath $t7Dir -Recurse -Force -ErrorAction SilentlyContinue }
+
+# --- T8: once encryption is established, a non-.enc restore source is dropped / refused ---
+$t8Root = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-t8-' + [guid]::NewGuid().ToString('N'))
+try {
+  $t8Dir = Join-Path $t8Root 'host/inst/APPDB/hourly'
+  New-Item -ItemType Directory -Path $t8Dir -Force | Out-Null
+  $t8Side = '{"FirstLSN":1,"LastLSN":2,"DatabaseBackupLSN":1,"CheckpointLSN":1,"Finish":"2026-09-05T07:00:00.0000000Z"}'
+  $t8v2 = Join-Path $t8Dir 'APPDB_20260905-070000.bak.enc'
+  $t8v1 = Join-Path $t8Dir 'APPDB_20260905-080000.bak.enc'
+  $t8bare = Join-Path $t8Dir 'APPDB_20260905-090000.bak'
+  foreach ($f in @($t8v2, $t8v1, $t8bare)) {
+    Set-Content -LiteralPath $f -Value 'x' -Encoding ASCII
+    Set-Content -LiteralPath ($f + '.meta.json') -Value $t8Side -Encoding ASCII
+  }
+  $n8 = { param($set) @($set | Where-Object { $_.File -notlike '*.enc' }).Count }
+  $e8 = { param($set) @($set | Where-Object { $_.File -like '*.enc' }).Count }
+  $cArgs = @{ Connection = $null; Root = $t8Root; HostName = 'host'; InstanceLabel = 'inst'; Database = 'APPDB' }
+
+  $all = @(Get-SebPointCatalogue @cArgs)
+  Assert ($all.Count -eq 3) 'default (not established): all three files are in the point catalogue'
+  $set = @(Get-SebPointCatalogue @cArgs -Established $true -AllowUnencrypted $false)
+  Assert ((& $n8 $set) -eq 0) 'established: the bare .bak is excluded from the point catalogue'
+  Assert ((& $e8 $set) -eq 2) 'established: both .enc files (v1 and v2 era) are kept'
+  $set2 = @(Get-SebPointCatalogue @cArgs -Established $true -AllowUnencrypted $true)
+  Assert ((& $n8 $set2) -eq 1 -and $set2.Count -eq 3) 'the allow-flag re-admits the bare .bak'
+  $set3 = @(Get-SebPointCatalogue @cArgs -Established $false -AllowUnencrypted $false)
+  Assert ($set3.Count -eq 3) 'not established: nothing is excluded even without the allow-flag'
+
+  $rc = @(Get-SebRestoreCatalogue -Root $t8Root)
+  Assert ($rc.Count -eq 3) 'default: the restore list shows all three files'
+  $rc1 = @(Get-SebRestoreCatalogue -Root $t8Root -Established $true -AllowUnencrypted $false)
+  Assert ($rc1.Count -eq 2 -and @($rc1 | Where-Object { $_.Path -notlike '*.enc' }).Count -eq 0) 'established: the restore list drops the bare .bak, keeps both .enc'
+  $rc2 = @(Get-SebRestoreCatalogue -Root $t8Root -Established $true -AllowUnencrypted $true)
+  Assert ($rc2.Count -eq 3) 'established + allow-flag: the restore list keeps the bare .bak'
+
+  # Retention/status see everything regardless.
+  Assert (@(Get-SebFolderFacts -Directory $t8Dir | Where-Object { $_.FullName -notlike '*.meta.json' }).Count -ge 3) 'Get-SebFolderFacts still sees every file'
+
+  $stage = Join-Path $t8Root 'stage'
+  $msg = ''; $out = $null
+  try { $out = Resolve-SebRestoreSource -File $t8bare -StagingDir $stage -Established $true } catch { $msg = $_.Exception.Message }
+  Assert ($msg -like '*-AllowUnencryptedSource*' -and $null -eq $out) 'established: resolving a bare source is refused, with no output'
+  $msg = ''; $out = $null
+  try { $out = Resolve-SebRestoreSource -File ($t8bare + '.zip') -StagingDir $stage -Established $true } catch { $msg = $_.Exception.Message }
+  Assert ($msg -ne '' -and $null -eq $out) 'established: a .zip source is refused too'
+  $ok8 = Resolve-SebRestoreSource -File $t8bare -StagingDir $stage -Established $true -AllowUnencryptedSource $true
+  Assert ($ok8 -eq $t8bare) 'the allow-flag lets a bare source through'
+  $ok9 = Resolve-SebRestoreSource -File $t8bare -StagingDir $stage
+  Assert ($ok9 -eq $t8bare) 'not established: a bare source resolves as before'
+  $msg = ''; $out = $null
+  try { $out = Get-SebRestoreSource -Connection $null -File $t8bare -Established $true } catch { $msg = $_.Exception.Message }
+  Assert ($msg -like '*-AllowUnencryptedSource*' -and $null -eq $out) 'established: Get-SebRestoreSource refuses a bare source with no output'
+  $gp = Get-SebRestoreSource -Connection $null -File $t8bare -Established $true -AllowUnencryptedSource $true
+  Assert ($gp.Source -eq $t8bare) 'Get-SebRestoreSource honours the allow-flag'
+  Remove-SebRestoreSource $gp
+}
+finally { Remove-Item -LiteralPath $t8Root -Recurse -Force -ErrorAction SilentlyContinue }
+
+# --- WBR I2: the refuse-unencrypted gate follows the CURRENT EncryptBackups toggle ---
+$g1 = [pscustomobject]@{ EncryptBackups = $false; ActiveKeyId = 'k1' }
+$g2 = [pscustomobject]@{ EncryptBackups = $true; ActiveKeyId = '' }
+$g3 = [pscustomobject]@{ EncryptBackups = $true; ActiveKeyId = 'k1' }
+Assert (-not (Test-SebRefuseUnencrypted $g1)) 'EncryptBackups off with a key kept: the gate is OFF (plaintext admitted)'
+Assert (Test-SebEncryptionEstablished $g1) '  while the instance still reads as established for its other uses'
+Assert (Test-SebRefuseUnencrypted $g2) 'EncryptBackups on (no key yet): the gate is ON'
+Assert (Test-SebRefuseUnencrypted $g3) 'EncryptBackups on with a key: the gate is ON'
+Assert (-not (Test-SebRefuseUnencrypted $null)) 'a null context never refuses'
+Assert (-not (Test-SebRefuseUnencrypted ([pscustomobject]@{ DataSource = 'x' }))) 'a context without the flag never refuses'
+$i2Root = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-i2-' + [guid]::NewGuid().ToString('N'))
+try {
+  $i2Dir = Join-Path $i2Root 'host/inst/APPDB/hourly'
+  New-Item -ItemType Directory -Path $i2Dir -Force | Out-Null
+  $i2Side = '{"FirstLSN":1,"LastLSN":2,"DatabaseBackupLSN":1,"CheckpointLSN":1,"Finish":"2026-09-05T07:00:00.0000000Z"}'
+  $i2a = Join-Path $i2Dir 'APPDB_20260905-070000.bak'
+  $i2b = Join-Path $i2Dir 'APPDB_20260905-080000.bak'
+  foreach ($f in @($i2a, $i2b)) { Set-Content -LiteralPath $f -Value 'x' -Encoding ASCII; Set-Content -LiteralPath ($f + '.meta.json') -Value $i2Side -Encoding ASCII }
+  $i2Args = @{ Connection = $null; Root = $i2Root; HostName = 'host'; InstanceLabel = 'inst'; Database = 'APPDB' }
+  $cOff = @(Get-SebPointCatalogue @i2Args -Established (Test-SebRefuseUnencrypted $g1) -AllowUnencrypted $false)
+  Assert ($cOff.Count -eq 2) 'gate off (EncryptBackups Off, key kept): both plaintext sets are in the point catalogue'
+  $cnt = 0
+  $cOn = @(Get-SebPointCatalogue @i2Args -Established (Test-SebRefuseUnencrypted $g3) -AllowUnencrypted $false -ExcludedCount ([ref]$cnt))
+  Assert ($cOn.Count -eq 0 -and $cnt -eq 2) "gate on: both plaintext sets are excluded and counted (excluded=$cnt)"
+  $rOff = @(Get-SebRestoreCatalogue -Root $i2Root -Established (Test-SebRefuseUnencrypted $g1) -AllowUnencrypted $false)
+  Assert ($rOff.Count -eq 2) 'gate off: the restore list shows the plaintext sets'
+  $rOn = @(Get-SebRestoreCatalogue -Root $i2Root -Established (Test-SebRefuseUnencrypted $g3) -AllowUnencrypted $false)
+  Assert ($rOn.Count -eq 0) 'gate on: the restore list hides the plaintext sets'
+
+  # -TestRestore: say WHY there is no plan, with the count
+  $plainOnly = Resolve-SebRestoreTestPlan -Catalogue $cOn -Excluded $cnt
+  Assert ($plainOnly.Error -like '*2 plaintext backup set(s) were excluded*' -and $plainOnly.Error -like '*encrypted full*' -and $plainOnly.Error -like '*-AllowUnencryptedSource*') 'restore test: a plaintext-only catalogue names the exclusion and its count, not a bare "no full"'
+  $bare = Resolve-SebRestoreTestPlan -Catalogue @() -Excluded 0
+  Assert ($bare.Error -like '*no full backup*' -and $bare.Error -notlike '*excluded*') 'restore test: with nothing excluded the plain no-full error is unchanged'
+  $okPlan = Resolve-SebRestoreTestPlan -Catalogue $cOff -Excluded 0
+  Assert (-not $okPlan.Error -and @($okPlan.Steps).Count -ge 1) 'restore test: an admitted plaintext catalogue yields a plan'
+  $stale = Resolve-SebRestoreTestPlan -Catalogue $cOff -Excluded 3
+  Assert (-not $stale.Error -and $stale.Note -like '*3 plaintext backup set(s) were excluded*') 'restore test: a usable plan with exclusions carries a note naming the count'
+}
+finally { Remove-Item -LiteralPath $i2Root -Recurse -Force -ErrorAction SilentlyContinue }
 Write-Host 'ALL PASS'

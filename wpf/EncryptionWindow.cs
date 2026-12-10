@@ -164,13 +164,19 @@ class EncryptionWindow
         try { file = AlertsWindow.WriteSecretsFile(secrets); }
         catch (Exception ex) { Flash("Could not prepare the passphrase for hand-off: " + ex.Message); return; }
         string lastJson = null;
-        RunJob("--setup-encryption \"" + file + "\"" + (rotate ? " --rotate" : ""), rotate ? "Making a new key" : "Setting up encryption",
+        // The elevated engine writes the recovery key here (DPAPI CurrentUser); it never
+        // goes through the job's stdout or its seb-job log.
+        string keyFile = Path.Combine(Path.GetTempPath(), "seb-recovery-" + Guid.NewGuid().ToString("N") + ".bin");
+        RunJob("--setup-encryption \"" + file + "\"" + (rotate ? " --rotate" : "") + " --recovery-out \"" + keyFile + "\"", rotate ? "Making a new key" : "Setting up encryption",
             delegate(string json) { lastJson = json; },
             delegate(bool ok)
             {
                 AlertsWindow.DeleteQuietly(file);
                 pass1.Clear(); pass2.Clear();
-                string key = Engine.JsonField(lastJson, "RecoveryKey");
+                string key = ok ? AlertsWindow.ReadRecoveryKeyFile(keyFile) : "";
+                AlertsWindow.DeleteQuietly(keyFile);
+                // An engine that predates the out-file prints the key in its result instead.
+                if (key.Length == 0) { key = Engine.JsonField(lastJson, "RecoveryKey"); }
                 if (ok && key.Length > 0)
                 {
                     revealText.Text = key;
@@ -179,6 +185,14 @@ class EncryptionWindow
                     storedBox.IsChecked = false;
                     revealCard.BringIntoView();
                     log.SetTitle("Encryption is on - store the recovery key above");
+                }
+                else if (ok)
+                {
+                    // Set up, but the key never reached us (e.g. the job ran under another Windows
+                    // account, so its DPAPI file is not ours to open). Say so rather than show nothing.
+                    log.Visibility = Visibility.Visible;
+                    log.SetTitle("Encryption is on - but no recovery key to store");
+                    log.SetLines(new string[] { "Encryption is set up, but the one-time recovery key could not be read back (this can happen if setup was elevated under a different Windows account). Run setup again, or rotate the key, to get a fresh recovery key to store." });
                 }
                 if (ok && onDone != null) { onDone(); }
             });

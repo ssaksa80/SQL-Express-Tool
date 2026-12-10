@@ -34,7 +34,7 @@ class SebWpf
         bool backupNow = false;
         string rescheduleJson = null, applySetupJson = null, liveFile = null;
         string alertsJson = null; bool testAlert = false, clearAlerts = false, testRestore = false;
-        string setupEncryptionFile = null, importKeyFile = null; bool rotateKey = false;
+        string setupEncryptionFile = null, importKeyFile = null, recoveryOutFile = null; bool rotateKey = false;
         string offsiteJson = null; bool syncOffsite = false, disableOffsite = false;
         for (int i = 0; i < args.Length; i++)
         {
@@ -55,6 +55,7 @@ class SebWpf
             if (args[i] == "--test-restore") { testRestore = true; }
             if (args[i] == "--setup-encryption" && i + 1 < args.Length) { setupEncryptionFile = args[++i]; }
             if (args[i] == "--rotate") { rotateKey = true; }
+            if (args[i] == "--recovery-out" && i + 1 < args.Length) { recoveryOutFile = args[++i]; }
             if (args[i] == "--import-encryption-key" && i + 1 < args.Length) { importKeyFile = args[++i]; }
             if (args[i] == "--configure-offsite" && i + 1 < args.Length) { offsiteJson = args[++i]; }
             if (args[i] == "--sync-offsite") { syncOffsite = true; }
@@ -132,10 +133,11 @@ class SebWpf
         // file the engine reads and deletes; only that file's PATH is on a command line.
         if (setupEncryptionFile != null)
         {
-            string again = "--setup-encryption \"" + setupEncryptionFile + "\"" + (rotateKey ? " --rotate" : "");
+            string again = "--setup-encryption \"" + setupEncryptionFile + "\"" + (rotateKey ? " --rotate" : "")
+                + (recoveryOutFile != null ? " --recovery-out \"" + recoveryOutFile + "\"" : "");
             if (!Install.IsElevated()) { Install.Relaunch(again + LiveArg(liveFile), true); return 0; }
             AppSettings.Mode = Install.DetectMode();
-            return WithJobEngine(liveFile, delegate { return RunEngineHeadless("-SetupEncryption -EncryptionSecretsFile " + Engine.QuoteArg(setupEncryptionFile) + (rotateKey ? " -RotateKey" : ""), liveFile); });
+            return WithJobEngine(liveFile, delegate { return RunEngineHeadless("-SetupEncryption -EncryptionSecretsFile " + Engine.QuoteArg(setupEncryptionFile) + (rotateKey ? " -RotateKey" : "") + (recoveryOutFile != null ? " -RecoveryKeyOutFile " + Engine.QuoteArg(recoveryOutFile) : ""), liveFile); });
         }
         if (importKeyFile != null)
         {
