@@ -3352,9 +3352,13 @@ function Expand-SebFile {
 # outside the share). Three cases: a valid slot (checked), under the share but in no valid slot (refused once
 # established - it was moved), wholly outside the share (name + sidecar only).
 function Get-SebEncRestoreExpected {
-  param([string]$File, [string]$SharePath, [bool]$Established)
+  param([string]$File, [string]$SharePath)
   $expected = Resolve-SebExpectedFromPath -Path $File -SharePath $SharePath
-  if ($Established -and $null -eq $expected -and (Test-SebPathUnderShare -Path $File -SharePath $SharePath)) {
+  # Unconditional, and deliberately NOT gated on the EncryptBackups toggle or "established" state: this runs only
+  # for a .enc file being restored, and a .enc that sits UNDER the share but in no valid slot was relocated there -
+  # a relocation attack whether or not encryption is currently switched on. A file wholly OUTSIDE the share is a
+  # lone file ($expected stays $null, no throw) and is still checked by its name and sidecar.
+  if ($null -eq $expected -and (Test-SebPathUnderShare -Path $File -SharePath $SharePath)) {
     throw ('{0} is under the backup share but not in a recognized <host>\<instance>\<database>\<kind> slot - it was moved, and was not restored' -f (Split-Path -Leaf $File))
   }
   return $expected
@@ -3385,7 +3389,7 @@ function Resolve-SebRestoreSource {
     }
     $decrypted = Join-Path $StagingDir ([System.IO.Path]::GetFileNameWithoutExtension($current))   # strips .enc
     # The slot comes from where the file sits under the share; a file outside the share layout has none.
-    $expected = Get-SebEncRestoreExpected -File $current -SharePath $SharePath -Established $Established
+    $expected = Get-SebEncRestoreExpected -File $current -SharePath $SharePath
     Unprotect-SebFile -Source $current -Destination $decrypted -Keyring $Keyring -Expected $expected
     $current = $decrypted
   }
@@ -5704,7 +5708,7 @@ function Invoke-SebRestoreSteps {
         try { $preRing = Read-SebKeyring }
         catch { throw ('{0} is encrypted, and the keys are readable only by administrators - run this from an elevated console' -f (Split-Path -Leaf $preFile)) }
       }
-      $preExpected = Get-SebEncRestoreExpected -File $preFile -SharePath $SharePath -Established $Established
+      $preExpected = Get-SebEncRestoreExpected -File $preFile -SharePath $SharePath
       Unprotect-SebFile -Source $preFile -Destination '' -Keyring $preRing -Expected $preExpected -VerifyOnly
     }
 

@@ -2821,6 +2821,15 @@ try {
   foreach ($a in $iset) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $lone $a.Name) }
   $loneOut = Resolve-SebRestoreSource -File (Join-Path $lone $iset[0].Name) -StagingDir (Join-Path $lone 'rs') -Keyring $ring -SharePath $iShare -Established $true
   Assert ((Get-FileHash -LiteralPath $loneOut).Hash -eq (Get-FileHash $plainF).Hash) 'a genuinely lone file outside the share still restores (name + sidecar only)'
+  # (re-review minor) the out-of-layout refusal must NOT be coupled to the refuse-unencrypted toggle: a relocated
+  # .enc under the share is still a relocation when EncryptBackups is Off-with-key-kept (-Established $false). The
+  # name+sidecar fallback would otherwise pass (both are copied), so only the out-of-layout check can refuse it.
+  $iTog = Join-Path $iShare 'scratch'; [void](New-Item -ItemType Directory -Path $iTog -Force)
+  foreach ($a in $iset) { Copy-Item -LiteralPath $a.Src -Destination (Join-Path $iTog $a.Name) }
+  $iTogStage = Join-Path $iShare ('rs-tog-' + [Guid]::NewGuid().ToString('N'))
+  $togMsg = ''; try { [void](Resolve-SebRestoreSource -File (Join-Path $iTog $iset[0].Name) -StagingDir $iTogStage -Keyring $ring -SharePath $iShare -Established $false) } catch { $togMsg = $_.Exception.Message }
+  Assert ($togMsg -like '*under the backup share but not in a recognized*slot*') 'a relocated .enc under the share is refused even with -Established $false (out-of-layout check is not coupled to the toggle)'
+  Assert (-not (Test-Path -LiteralPath (Join-Path $iTogStage $iName))) '  and nothing was staged'
 
   # ---- ENC-3e. (whole-branch review I3) the whole chain is verified BEFORE the first RESTORE ----
   $vShare = Join-Path $encRoot ('i3-' + [Guid]::NewGuid().ToString('N'))
