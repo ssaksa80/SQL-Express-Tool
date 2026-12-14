@@ -270,12 +270,20 @@ static class Engine
         return b.ToString();
     }
 
-    // Enumerate backup sets. Returns an empty list on any failure rather than throwing.
-    public static List<RestoreSet> RestoreList()
+    // Listing, inspecting and verifying only read, so they may see a plain backup while encryption is on;
+    // restoring one needs the restore window's own confirmation (RestoreWindow.GateRestoreArgs).
+    const string ReadUnverified = " -AllowUnencryptedSource";
+
+    // The dashboards' list: what the engine would restore without being asked twice.
+    public static List<RestoreSet> RestoreList() { return RestoreList(false); }
+
+    // Enumerate backup sets; includeUnverified (the restore window) adds the plain ones, which it marks.
+    // Returns an empty list on any failure rather than throwing.
+    public static List<RestoreSet> RestoreList(bool includeUnverified)
     {
         List<RestoreSet> result = new List<RestoreSet>();
         StringBuilder all = new StringBuilder();
-        Run("-RestoreList", delegate(string line) { all.AppendLine(line); });
+        Run("-RestoreList" + (includeUnverified ? ReadUnverified : ""), delegate(string line) { all.AppendLine(line); });
         string json = LastJsonLine(all.ToString());
         if (json == null) { return result; }
         try
@@ -311,7 +319,7 @@ static class Engine
     public static Dictionary<string, object> RestoreInspect(string path)
     {
         StringBuilder all = new StringBuilder();
-        Run("-RestoreInspect " + QuoteArg(path), delegate(string line) { all.AppendLine(line); });
+        Run("-RestoreInspect " + QuoteArg(path) + ReadUnverified, delegate(string line) { all.AppendLine(line); });
         string json = LastJsonLine(all.ToString());
         if (json == null) { return null; }
         try
@@ -328,7 +336,7 @@ static class Engine
     {
         error = "";
         StringBuilder all = new StringBuilder();
-        Run("-RestoreVerify " + QuoteArg(path), delegate(string line) { all.AppendLine(line); });
+        Run("-RestoreVerify " + QuoteArg(path) + ReadUnverified, delegate(string line) { all.AppendLine(line); });
         string json = LastJsonLine(all.ToString());
         if (json == null) { error = "no response from engine"; return false; }
         try

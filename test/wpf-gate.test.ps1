@@ -32,4 +32,83 @@ Assert (-not (Invoke-Gate '{"EncryptBackups":false,"ActiveKeyId":"abcd0000abcd00
 Assert (Invoke-Gate '{"ActiveKeyId":"abcd0000abcd0000"}') 'a key imported and encryption never set: prompts, as the engine refuses'
 Assert (-not (Invoke-Gate '{"SharePath":"x"}')) 'never encrypted: no prompt'
 Assert (-not (Invoke-Gate 'not json')) 'an unreadable summary: no prompt (the engine still refuses on its own)'
+# ---- reading is not restoring: list, inspect and verify admit a plain set; only the confirmed restore does --
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ('seb-wpfgate-' + [guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Path $tmp)
+try {
+  # A stand-in engine that records what it was asked for, run by the shell's own Engine.Run.
+  $stub = Join-Path $tmp 'stub.ps1'
+  Set-Content -LiteralPath $stub -Encoding ASCII -Value @(
+    'Add-Content -LiteralPath (Join-Path $PSScriptRoot ''args.txt'') -Value ($args -join '' '')',
+    'Write-Output ''{"Ok":true,"Readable":true,"Sets":[{"Database":"d","Kind":"hourly","Path":"C:\\x\\a.bak","Bytes":1,"TakenUtc":"2026-01-01T00:00:00Z"}]}''')
+  $engineType.GetMethod('UseEngine', $all).Invoke($null, [object[]]@($stub.PSObject.BaseObject))
+  function Get-Asked([string]$Method, [object[]]$Parameters) {
+    $argsFile = Join-Path $tmp 'args.txt'
+    Remove-Item -LiteralPath $argsFile -ErrorAction SilentlyContinue
+    $m = @($engineType.GetMethods($all) | Where-Object { $_.Name -eq $Method -and $_.GetParameters().Count -eq $Parameters.Count })[0]
+    if ($null -eq $m) { return "no Engine.$Method with $($Parameters.Count) parameter(s)" }
+    [void]$m.Invoke($null, $Parameters)
+    return [string](Get-Content -LiteralPath $argsFile -Raw)
+  }
+  $a = Get-Asked 'RestoreList' @($true)
+  Assert ($a -like '*-RestoreList*-AllowUnencryptedSource*') "the restore window's list includes plain sets ($a)"
+  $a = Get-Asked 'RestoreList' @()
+  Assert ($a -like '*-RestoreList*' -and $a -notlike '*-AllowUnencryptedSource*') "the dashboards' list stays gated ($a)"
+  $a = Get-Asked 'RestoreInspect' @('C:\x\a.bak')
+  Assert ($a -like '*-RestoreInspect*-AllowUnencryptedSource*') "inspect may read a plain set ($a)"
+  $a = Get-Asked 'RestoreVerify' @('C:\x\a.bak', '')
+  Assert ($a -like '*-RestoreVerify*-AllowUnencryptedSource*') "verify may read a plain set ($a)"
+  $a = Get-Asked 'RestoreToPoint' @('d', 'e', [datetime]'2026-01-01', $false, $null)
+  Assert ($a -like '*-RestoreToPoint*' -and $a -notlike '*-AllowUnencryptedSource*') "point-in-time restore never admits plain sets ($a)"
+
+  # The confirm dialog is the only way the flag reaches -RestoreRun.
+  $gateArgs = $window.GetMethod('GateRestoreArgs', $all)
+  Assert ($null -ne $gateArgs) 'RestoreWindow has the testable confirm gate'
+  $on = $parse.Invoke($null, [object[]]@('{"EncryptBackups":true}'))
+  $off = $parse.Invoke($null, [object[]]@('{"EncryptBackups":false}'))
+  $script:asked = 0
+  $yes = [Func[bool]] { $script:asked++; $true }
+  $no = [Func[bool]] { $script:asked++; $false }
+  Assert ($gateArgs.Invoke($null, [object[]]@('-RestoreRun', 'C:\x\a.bak', $on, $yes)) -ceq '-RestoreRun -AllowUnencryptedSource' -and $script:asked -eq 1) 'a plain source, confirmed: asked once, flag added'
+  Assert ($null -eq $gateArgs.Invoke($null, [object[]]@('-RestoreRun', 'C:\x\a.bak', $on, $no))) 'declined: no restore at all'
+  $script:asked = 0
+  Assert ($gateArgs.Invoke($null, [object[]]@('-RestoreRun', 'C:\x\a.bak.enc', $on, $yes)) -ceq '-RestoreRun' -and $script:asked -eq 0) 'an encrypted source: no prompt, no flag'
+  Assert ($gateArgs.Invoke($null, [object[]]@('-RestoreRun', 'C:\x\a.bak', $off, $yes)) -ceq '-RestoreRun' -and $script:asked -eq 0) 'gate off: no prompt, no flag'
+  $src = [IO.File]::ReadAllText((Join-Path $root 'wpf\RestoreWindow.cs'))
+  Assert (([regex]::Matches($src, '" -AllowUnencryptedSource"')).Count -eq 1) 'the window adds the flag in one place only'
+
+  # Plain sets are marked as unverified, in the list and on the selected set.
+  function Get-Texts($node) {
+    if ($node -is [System.Windows.Controls.TextBlock]) { $node.Text }
+    if ($node -is [System.Windows.DependencyObject]) { foreach ($c in [System.Windows.LogicalTreeHelper]::GetChildren($node)) { Get-Texts $c } }
+  }
+  $setType = @($asm.GetTypes() | Where-Object { $_.Name -eq 'RestoreSet' })[0]
+  function New-Set([string]$Path) {
+    $s = [Activator]::CreateInstance($setType, $true)
+    foreach ($kv in @{ Database = 'd'; Kind = 'hourly'; Path = $Path; TakenUtc = '2026-01-01T00:00:00Z' }.GetEnumerator()) { $setType.GetField($kv.Key, $all).SetValue($s, $kv.Value) }
+    return $s
+  }
+  @($asm.GetTypes() | Where-Object { $_.Name -eq 'Theme' })[0].GetMethod('Apply', $all).Invoke($null, $null)   # the shell's colours, as at startup
+  function Get-Marks($Status, [string]$Path) {
+    $w = [Activator]::CreateInstance($window, $true)
+    [void]$window.GetMethod('BuildRoot', $all).Invoke($w, $null)
+    $window.GetField('gateStatus', $all).SetValue($w, $Status)
+    $set = New-Set $Path
+    $list = [Activator]::CreateInstance([System.Collections.Generic.List``1].MakeGenericType($setType))
+    [void]$list.Add($set)
+    [void]$window.GetMethod('ApplySets', $all).Invoke($w, [object[]]@(, $list))
+    $inList = @(Get-Texts $window.GetField('setList', $all).GetValue($w) | Where-Object { $_ -like '*unverified*' }).Count
+    $window.GetField('current', $all).SetValue($w, $set)
+    $info = New-Object 'System.Collections.Generic.Dictionary[string,object]'
+    $info['Database'] = 'd'; $info['Readable'] = $true
+    [void]$window.GetMethod('ApplyInspect', $all).Invoke($w, [object[]]@($info.PSObject.BaseObject))
+    $inDetail = @(Get-Texts $window.GetField('detail', $all).GetValue($w) | Where-Object { $_ -like '*cannot be verified*' }).Count
+    return "$inList/$inDetail"
+  }
+  Assert ((Get-Marks $on 'C:\x\a.bak') -eq '1/1') 'a plain set is marked unverified in the list and on selection'
+  Assert ((Get-Marks $on 'C:\x\a.bak.enc') -eq '0/0') 'an encrypted set is not'
+  Assert ((Get-Marks $off 'C:\x\a.bak') -eq '0/0') 'and nothing is marked while the gate is off'
+}
+finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 Write-Host 'ALL PASS'

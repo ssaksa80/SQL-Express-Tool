@@ -39,6 +39,7 @@ class RestoreWindow
 
     Dictionary<string, List<RestoreSet>> byDb = new Dictionary<string, List<RestoreSet>>();
     RestoreSet current;
+    BackupStatus gateStatus = new BackupStatus();   // read with the sets; decides which are marked unverified
     Dictionary<string, object> inspected;
     Border verifyCard;
     bool busy;
@@ -215,8 +216,9 @@ class RestoreWindow
         glow.Status("Reading backup sets…");
         Thread t = new Thread(delegate ()
         {
-            List<RestoreSet> sets = Engine.RestoreList();
-            Dispatch(delegate { ApplySets(sets); });
+            BackupStatus status = Engine.ReadStatus();
+            List<RestoreSet> sets = Engine.RestoreList(true);
+            Dispatch(delegate { gateStatus = status; ApplySets(sets); });
         });
         t.IsBackground = true; t.Start();
     }
@@ -337,6 +339,7 @@ class RestoreWindow
         sp.Children.Add(Ui.Text(LocalTime(r.TakenUtc), 12, Theme.Ink2));
         TextBlock sub = Ui.Text(r.Kind + " · " + (r.Bytes / 1048576) + " MB", 11, Theme.Ink3);
         sp.Children.Add(sub);
+        if (IsUnverified(r.Path, gateStatus)) { sp.Children.Add(Ui.Text("not encrypted — unverified", 11, Theme.Bad)); }
         g.Children.Add(sp);
         // per-set log affordance; e.Handled stops it also selecting the row
         TextBlock logHint = Ui.Text("log", 11, Theme.Ink3);
@@ -422,6 +425,7 @@ class RestoreWindow
         sqp.Children.Add(Mono("  WITH MOVE …, RECOVERY, CHECKSUM"));
         sqp.Children.Add(Divider());
         sqp.Children.Add(Check(readable, readable ? "SQL Server can read this file" : "SQL cannot read this file — grant its service account read on the folder"));
+        if (IsUnverified(current.Path, gateStatus)) { sqp.Children.Add(Check(false, "Not encrypted — where it came from and what it holds cannot be verified")); }
         sqp.Children.Add(Check(true, "Restores to a NEW database — the source is untouched"));
         seq.Child = sqp; detail.Children.Add(seq);
 
@@ -673,7 +677,7 @@ class RestoreWindow
                 vIcon.Text = ok ? "✓" : "!";
                 vIcon.Foreground = ok ? Theme.Ok : Theme.Bad;
                 vText.Text = ok
-                    ? "RESTORE VERIFYONLY passed — media is complete and restorable (CHECKSUM ok)"
+                    ? "RESTORE VERIFYONLY passed — media is complete and restorable (CHECKSUM ok)" + (IsUnverified(path, gateStatus) ? " — not encrypted, so its origin is still unverified" : "")
                     : "RESTORE VERIFYONLY failed — " + err;
                 vText.Foreground = ok ? Theme.Ok : Theme.Bad;
                 glow.Status(ok ? ("Verification passed — " + dbName + " backup is restorable")
@@ -742,13 +746,12 @@ class RestoreWindow
         if (restrictedBox != null && restrictedBox.IsChecked == true) { args += " -RestoreRestrictedUser"; }
         // While encryption is on, a plain backup cannot be authenticated: the engine
         // refuses it unless told otherwise, and the flag goes only on an explicit yes.
-        if (!IsEncrypted(current.Path) && RefusesUnencrypted(Engine.ReadStatus()))
+        args = GateRestoreArgs(args, current.Path, Engine.ReadStatus(), delegate
         {
-            MessageBoxResult c = MessageBox.Show(win, "This backup is not encrypted and cannot be verified. Restore anyway?",
-                "Unencrypted backup", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
-            if (c != MessageBoxResult.Yes) { return; }
-            args += " -AllowUnencryptedSource";
-        }
+            return MessageBox.Show(win, "This backup is not encrypted and cannot be verified. Restore anyway?",
+                "Unencrypted backup", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
+        });
+        if (args == null) { return; }
 
         busy = true; UpdateStart(db, true);
         glow.Begin("Restoring " + target);
@@ -1153,6 +1156,16 @@ class RestoreWindow
     {
         if (s.EncryptBackups) { return true; }
         return !s.EncryptBackupsSet && !string.IsNullOrEmpty(s.ActiveKeyId);
+    }
+
+    internal static bool IsUnverified(string path, BackupStatus s) { return !IsEncrypted(path) && RefusesUnencrypted(s); }
+
+    // The -RestoreRun arguments after the confirmation: unchanged when nothing needs confirming, with the
+    // flag only on an explicit yes, and null (restore nothing) on a no.
+    internal static string GateRestoreArgs(string args, string path, BackupStatus s, Func<bool> confirm)
+    {
+        if (!IsUnverified(path, s)) { return args; }
+        return confirm() ? args + " -AllowUnencryptedSource" : null;
     }
 
     // Whether this host runs point-in-time (Full) mode, from the public summary. Read once
