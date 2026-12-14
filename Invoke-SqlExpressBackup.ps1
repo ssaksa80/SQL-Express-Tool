@@ -1383,6 +1383,38 @@ function Write-SebKeyring {
   Set-SebSecretAcl $path
 }
 
+# A config that names no key takes the newest of these (by CreatedUtc) - the key import's rule, and -Setup's
+# for keys imported before there was a config. Returns whether it set one. EncryptBackups is not touched.
+function Set-SebActiveKeyIfNone {
+  param($Config, [object[]]$Escrows = @())
+  if ($Config.PSObject.Properties['ActiveKeyId'] -and [string]$Config.ActiveKeyId -ne '') { return $false }
+  if (@($Escrows).Count -eq 0) { return $false }
+  $newest = @($Escrows | Sort-Object CreatedUtc)[-1]
+  Add-Member -InputObject $Config -MemberType NoteProperty -Name 'ActiveKeyId' -Value ([string]$newest.KeyId) -Force
+  return $true
+}
+
+# The escrows in the config folder whose key this server really holds (it is in the keyring). A server that
+# never set up or imported a key has none.
+function Get-SebLocalKeyEscrows {
+  $files = @(Get-ChildItem -LiteralPath $script:SebConfigDir -Filter 'encryption-key-*.json' -File -ErrorAction SilentlyContinue)
+  if ($files.Count -eq 0) { return @() }
+  try { $ring = Read-SebKeyring }
+  catch {
+    Write-SebLog ('there is a key escrow here but the keyring cannot be read ({0}) - run -ImportEncryptionKey again' -f $_.Exception.Message) 'WARN'
+    return @()
+  }
+  $held = @()
+  foreach ($f in $files) {
+    try {
+      $escrow = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
+      if ($ring.ContainsKey([string]$escrow.KeyId)) { $held += $escrow }
+    }
+    catch { Write-SebLog ('ignoring an unreadable key escrow {0}' -f $f.Name) 'WARN' }
+  }
+  return $held
+}
+
 # The key new backups are encrypted with, from config and the keyring - or a clear refusal.
 function Get-SebActiveEncryptionKey {
   param($Config)
@@ -4868,7 +4900,12 @@ function Invoke-SebSetup {
   # host without its key id (every pass then failed). Setup's own values still win.
   $previousConfig = $null
   if (Test-Path -LiteralPath (Get-SebConfigPath)) { try { $previousConfig = Read-SebConfig } catch { } }
-  Write-SebConfig (Merge-SebPreservedConfig -New $newConfig -Previous $previousConfig)
+  $finalConfig = Merge-SebPreservedConfig -New $newConfig -Previous $previousConfig
+  # A key imported before this server had a config is still its key: recording it keeps plaintext refused.
+  if (Set-SebActiveKeyIfNone -Config $finalConfig -Escrows @(Get-SebLocalKeyEscrows)) {
+    Write-SebLog ('recorded the encryption key {0} this server already holds; -Reschedule -EncryptBackups On or Off decides whether new backups are encrypted' -f $finalConfig.ActiveKeyId) 'WARN'
+  }
+  Write-SebConfig $finalConfig
 
   Write-Host ''
   Write-Host ('Setup complete. Config in {0}' -f $script:SebConfigDir)
@@ -6887,6 +6924,11 @@ try {
       # A recovery key has a shape a passphrase almost never has; anything else is a passphrase.
       if (($typed -replace '[\s-]', '') -match '^[0-9A-Fa-f]{64}$') { $recoveryText = $typed } else { $passphrase = $typed }
     }
+    # A rebuilt server may import its key before -Setup has made the folder the keyring goes in.
+    if (-not (Test-Path -LiteralPath $script:SebConfigDir)) {
+      [void](New-Item -ItemType Directory -Path $script:SebConfigDir -Force)
+      Protect-SebConfigDir $script:SebConfigDir
+    }
     $ring = @{}
     try { $ring = Read-SebKeyring } catch { }
     $imported = @(); $failed = @(); $opened = @()
@@ -6910,12 +6952,8 @@ try {
     Write-SebKeyring -Keyring $ring
     $cfgNow = $null
     try { $cfgNow = Read-SebConfig } catch { }
-    if ($null -ne $cfgNow -and (-not $cfgNow.PSObject.Properties['ActiveKeyId'] -or [string]$cfgNow.ActiveKeyId -eq '')) {
-      # A rebuilt server: carry on with the newest imported key for new backups.
-      $newest = @($opened | Sort-Object CreatedUtc)[-1]
-      Add-Member -InputObject $cfgNow -MemberType NoteProperty -Name 'ActiveKeyId' -Value ([string]$newest.KeyId) -Force
-      Write-SebConfig -Config $cfgNow
-    }
+    # A rebuilt server: carry on with the newest imported key.
+    if ($null -ne $cfgNow -and (Set-SebActiveKeyIfNone -Config $cfgNow -Escrows $opened)) { Write-SebConfig -Config $cfgNow }
     $cfgFinal = $null
     try { $cfgFinal = Read-SebConfig } catch { }
     if ($null -ne $cfgFinal) { Write-SebPublicSummary -Config $cfgFinal -State (Read-SebState) }

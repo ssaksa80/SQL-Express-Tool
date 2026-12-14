@@ -3637,6 +3637,84 @@ finally {
   Remove-Item -LiteralPath $m4 -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# ---- import before setup: the key a rebuilt server imported is still its key after -Setup ------------
+# The real -ImportEncryptionKey and -Setup handlers in child processes, from a copy of the engine whose only
+# changes are what a unit suite cannot do: elevation, SYSTEM-only ACLs, and a SQL instance with its service.
+$f2 = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-f2-' + [Guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Path $f2 -Force)
+$f2Saved = $script:SebConfigDir
+try {
+  $f2Stubs = @'
+function Assert-SebElevated { param($Mode) }
+function Set-SebSecretAcl { param($Path) }
+function Protect-SebConfigDir { param($Path) }
+function Get-SebInstanceList { return @([pscustomobject]@{ DataSource = 'fake\I'; InstanceName = 'I'; Edition = 'Express'; Version = '16'; ServiceStatus = 'Running'; ServiceName = 'fake' }) }
+function Get-SebServiceAccount { param($ServiceName) return '' }
+function Get-SebAclIdentity { param($Account) return '' }
+function New-SebSqlConnection { param($DataSource, [switch]$WindowsAuth, $User, $Password) return (New-Object psobject | Add-Member -MemberType ScriptMethod -Name Dispose -Value { } -PassThru) }
+function Invoke-SebSqlTable { param($Connection, $Sql) return @([pscustomobject]@{ v = 'fake server' }) }
+function Test-SebScheduledIdentity { param($Connection) return [pscustomobject]@{ Ok = $true; Reason = 'stub' } }
+function Test-SebStagingWritable { param($Connection, $Staging, $SqlAccount) }
+function Test-SebShareWritableAsSystem { param($Share) return [pscustomobject]@{ Ok = $true; Inconclusive = $false; Detail = '' } }
+$script:SebEventSource = 'seb-suite-no-source'
+
+'@
+  $f2Marker = 'if ($DotSourceOnly) { return }'
+  $f2Engine = Join-Path $f2 'engine.ps1'
+  [System.IO.File]::WriteAllText($f2Engine, [System.IO.File]::ReadAllText($script).Replace($f2Marker, $f2Stubs + "`r`n" + $f2Marker), [System.Text.Encoding]::ASCII)
+  $f2Share = Join-Path $f2 'share'; [void](New-Item -ItemType Directory -Path $f2Share)
+
+  Add-Type -AssemblyName System.Security
+  $f2Pass = 'a long enough passphrase'
+  function New-F2Escrow([string]$Created) {
+    $esc = New-SebEscrow -DataKey (New-SebRandomBytes 32) -Passphrase $f2Pass -RecoveryKey (New-SebRandomBytes 32) -Iterations 2000 -InstanceLabel 'I'
+    $esc.CreatedUtc = $Created
+    $path = Join-Path $f2 (Get-SebEscrowName $esc.KeyId)
+    $esc | ConvertTo-Json | Set-Content -LiteralPath $path -Encoding ASCII
+    return [pscustomobject]@{ Id = [string]$esc.KeyId; Path = $path }
+  }
+  function Invoke-F2([string]$Cfg, [string[]]$Arguments) { return (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f2Engine -ConfigDir $Cfg @Arguments 2>&1 | Out-String) }
+  function Import-F2([string]$Cfg, [string]$EscrowPath) {
+    $secrets = Join-Path $f2 ('s-' + [Guid]::NewGuid().ToString('N') + '.bin')
+    [System.IO.File]::WriteAllText($secrets, [Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Protect([System.Text.Encoding]::UTF8.GetBytes((@{ Passphrase = $f2Pass } | ConvertTo-Json -Compress)), $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)))
+    return (Invoke-F2 $Cfg @('-ImportEncryptionKey', '-EncryptionKeyFile', $EscrowPath, '-EncryptionSecretsFile', $secrets))
+  }
+  function Setup-F2([string]$Cfg) { return (Invoke-F2 $Cfg @('-Setup', '-Instance', 'I', '-SharePath', $f2Share, '-StagingPath', (Join-Path $f2 'staging'), '-UseWindowsAuth')) }
+  function Read-F2([string]$Cfg, [string]$Name) { return (Get-Content -LiteralPath (Join-Path $Cfg $Name) -Raw | ConvertFrom-Json) }
+
+  $newer = New-F2Escrow '2026-02-01T00:00:00.0000000Z'
+  $older = New-F2Escrow '2026-01-01T00:00:00.0000000Z'
+  $f2Cfg = Join-Path $f2 'cfg'   # does not exist yet: a rebuilt server, key first
+  foreach ($e in @($newer, $older)) { $o = Import-F2 $f2Cfg $e.Path; Assert ($o -like '*"Ok":true*') "a key imports before -Setup ($($o.Trim()))" }
+  Assert (Test-Path -LiteralPath (Join-Path $f2Cfg (Get-SebEscrowName $newer.Id))) 'and its escrow is kept locally'
+  $o = Setup-F2 $f2Cfg
+  Assert ($o -like '*Setup complete*') "setup runs ($($o.Trim()))"
+  $c = Read-F2 $f2Cfg 'config.json'
+  Assert ($c.ActiveKeyId -eq $newer.Id) "setup adopts the newest imported key (got '$($c.ActiveKeyId)')"
+  Assert (-not $c.PSObject.Properties['EncryptBackups']) 'and leaves EncryptBackups unset'
+  $p = Read-F2 $f2Cfg 'public.json'
+  Assert ($p.ActiveKeyId -eq $newer.Id -and -not $p.PSObject.Properties['EncryptBackups']) 'public.json says the same'
+  $script:SebConfigDir = $f2Cfg
+  Assert (Test-SebRefuseUnencrypted (Read-SebRestoreContext)) 'so plaintext is refused'
+
+  # never encrypted: nothing changes
+  $f2Plain = Join-Path $f2 'cfg-plain'
+  $o = Setup-F2 $f2Plain
+  Assert ($o -like '*Setup complete*' -and -not (Read-F2 $f2Plain 'config.json').PSObject.Properties['ActiveKeyId'] -and -not (Read-F2 $f2Plain 'public.json').PSObject.Properties['ActiveKeyId']) "a never-encrypted server gets no key id ($($o.Trim()))"
+
+  # an escrow file that was never imported (its key is not in the keyring) is not a key this server holds
+  Copy-Item -LiteralPath (New-F2Escrow '2026-03-01T00:00:00.0000000Z').Path -Destination $f2Plain
+  [void](Setup-F2 $f2Plain)
+  Assert (-not (Read-F2 $f2Plain 'config.json').PSObject.Properties['ActiveKeyId']) 'a stray escrow file is not adopted'
+
+  # a config that already names a key keeps it
+  $third = New-F2Escrow '2026-04-01T00:00:00.0000000Z'
+  [void](Import-F2 $f2Cfg $third.Path)
+  [void](Setup-F2 $f2Cfg)
+  Assert ((Read-F2 $f2Cfg 'config.json').ActiveKeyId -eq $newer.Id) 'a reconfigure does not switch the active key'
+}
+finally { $script:SebConfigDir = $f2Saved; Remove-Item -LiteralPath $f2 -Recurse -Force -ErrorAction SilentlyContinue }
+
 # ---- after everything: a real log line still lands in the suite's folder, not the install's --------
 # A marker unique to this run, so lines another process writes to the real log cannot confuse it.
 $sentinel = 'seb-suite-sentinel-' + [Guid]::NewGuid().ToString('N')
