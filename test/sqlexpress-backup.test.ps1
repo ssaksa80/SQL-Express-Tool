@@ -46,7 +46,14 @@ Assert (-not ($code -match '(?m)^\s*\.\s+')) 'script dot-sources nothing - one c
 Assert (-not ($code -match 'sqlcmd')) 'script never shells out to sqlcmd (a -P argument is world-readable in the process list)'
 Assert ($code -match 'SqlCredential') 'script authenticates with SqlCredential, keeping the password a SecureString'
 
-. $script -DotSourceOnly
+$suiteConfigDir = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-suite-' + [Guid]::NewGuid().ToString('N'))
+. $script -DotSourceOnly -ConfigDir $suiteConfigDir
+
+# ---- the suite never logs into the real install ---------------------------------
+# Dot-sourcing defaults the config folder to the installed one, and most functions below log. Checked
+# before anything can write a line.
+$suiteTemp = [System.IO.Path]::GetTempPath()
+Assert ((Get-SebLogDir).StartsWith($suiteTemp, [System.StringComparison]::OrdinalIgnoreCase)) "the suite logs under a temp folder, not the installed one ($(Get-SebLogDir))"
 
 # ---- 1. DBNull is truthy: the snapshot filter has to survive it ------------------
 $rows = @(
@@ -576,7 +583,7 @@ try {
   $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
   Set-Content -LiteralPath $probeScript -Encoding ASCII -Value @(
     '$ErrorActionPreference = ''Stop''',
-    ". `"$script`" -DotSourceOnly",
+    ". `"$script`" -DotSourceOnly -ConfigDir `"$suiteConfigDir`"",
     "Set-SebStagingAcl -Path `"$probeTarget`" -SqlAccount '' -AlsoGrant @('$me')",
     "[void](Get-FileHash -LiteralPath `"$probeScript`" -Algorithm SHA256)",
     'Write-Host CHILD-OK'
@@ -3330,4 +3337,14 @@ finally {
   ${function:Write-SebLog} = $realLog
   Remove-Item -LiteralPath $plRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+# ---- after everything: a real log line still lands in the suite's folder, not the install's --------
+# A marker unique to this run, so lines another process writes to the real log cannot confuse it.
+$sentinel = 'seb-suite-sentinel-' + [Guid]::NewGuid().ToString('N')
+Write-SebLog $sentinel
+$sentinelName = 'backup-{0}.log' -f (Get-Date -Format 'yyyyMM')
+Assert (Select-String -LiteralPath (Join-Path $suiteConfigDir (Join-Path 'logs' $sentinelName)) -SimpleMatch $sentinel -Quiet) 'the suite log received the line'
+$realLog = Join-Path $env:ProgramData (Join-Path 'SqlExpressBackup\logs' $sentinelName)
+Assert (-not (Test-Path -LiteralPath $realLog) -or -not (Select-String -LiteralPath $realLog -SimpleMatch $sentinel -Quiet)) 'and the installed log did not'
+Remove-Item -LiteralPath $suiteConfigDir -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host 'ALL PASS'
