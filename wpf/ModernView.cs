@@ -679,12 +679,23 @@ class ModernView
             {
                 string result = Engine.JsonField(lastJson, "Result");
                 string db = Engine.JsonField(lastJson, "Database");
-                if (result == "ok") { glow.Finish(true, "Restore test passed — " + db + " restored and checked"); }
-                else if (result == "skipped") { glow.Finish(false, "Restore test skipped — " + Engine.JsonField(lastJson, "Message")); }
-                else if (result == "nothing to test") { glow.Finish(true, "Nothing to test yet — no backups on the share"); }
-                else { glow.Finish(false, "Restore test FAILED" + (db.Length > 0 ? " — " + db : "") + " (see the log)"); }
+                bool good;
+                string said = RestoreTestFinish(result, db, Engine.JsonField(lastJson, "Message"), out good);
+                glow.Finish(good, said);
                 busy = false; Refresh();
             });
+    }
+
+    // The progress bar's last line for a restore test, from the engine's result. 'busy' means another test
+    // holds the lock and this one did not start: nothing was tested, and nothing failed.
+    internal static string RestoreTestFinish(string result, string db, string message, out bool ok)
+    {
+        ok = result == "ok" || result == "busy" || result == "nothing to test";
+        if (result == "ok") { return "Restore test passed — " + db + " restored and checked"; }
+        if (result == "busy") { return "A restore test is already running — this one did not start"; }
+        if (result == "skipped") { return "Restore test skipped — " + message; }
+        if (result == "nothing to test") { return "Nothing to test yet — no backups on the share"; }
+        return "Restore test FAILED" + (db.Length > 0 ? " — " + db : "") + " (see the log)";
     }
 
     static string SinceText(string utc)

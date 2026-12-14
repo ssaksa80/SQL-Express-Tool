@@ -89,6 +89,7 @@ param(
   [switch]$RestoreCloseConnections,
   [string]$RestoreRecoveryState = 'RECOVERY',
   [switch]$RestoreToPoint,
+  [switch]$AllowUnencryptedSource,
   [string]$Database,
   [datetime]$StopAt,
   [switch]$FullInstall,
@@ -136,6 +137,7 @@ param(
   [switch]$RotateKey,
   [switch]$ImportEncryptionKey,
   [string]$EncryptionKeyFile,       # an escrow file to import from, instead of the share
+  [string]$RecoveryKeyOutFile,     # -SetupEncryption/-RotateKey: write the recovery key here (DPAPI CurrentUser JSON) instead of printing it
   [string]$EncryptionSecretsFile,   # DPAPI CurrentUser JSON {Passphrase|RecoveryKey} from the app, deleted after reading
   [ValidateSet('On', 'Off')]
   [string]$EncryptBackups = 'Off',
@@ -267,7 +269,14 @@ function Get-SebSafeName {
   $safe = $Name -replace '[\\/:*?"<>|]', '_'
   $safe = $safe.Trim().TrimEnd('.')
   if ([string]::IsNullOrWhiteSpace($safe)) { return '_' }
-  return $safe
+  # Every name that reached the share comes out of the two lines above, and keeps that folder. One that still
+  # ends in a space or a control character ('sales .') never did: Windows will not hold it.
+  if ([int]$safe[$safe.Length - 1] -gt 32) { return $safe }
+  # Trim dots and spaces until nothing changes, and add part of a hash of the real name, or 'sales .' would
+  # land in the folder of 'sales' and the two databases' backups would mix.
+  do { $length = $safe.Length; $safe = $safe.Trim().TrimEnd('.') } while ($safe.Length -ne $length)
+  if ([string]::IsNullOrWhiteSpace($safe)) { return '_' }
+  return ($safe + '-' + (Get-SebSha256Hex ([System.Text.Encoding]::UTF8.GetBytes($Name))).Substring(0, 8))
 }
 
 function Get-SebQuotedName {
@@ -275,9 +284,11 @@ function Get-SebQuotedName {
   return '[' + ($Name -replace '\]', ']]') + ']'
 }
 
+# Always a Unicode (N'') literal: without it SQL converts the text to the instance's code page, and a name
+# outside that page silently matches nothing.
 function Get-SebSqlLiteral {
   param([string]$Text)
-  return "'" + ($Text -replace "'", "''") + "'"
+  return "N'" + ($Text -replace "'", "''") + "'"
 }
 
 # Which databases are worth backing up, given sys.databases-shaped rows.
@@ -688,6 +699,20 @@ function Unprotect-SebString {
   finally { [System.Array]::Clear($bytes, 0, $bytes.Length) }
 }
 
+function ConvertFrom-SebSecureToPlain {
+  # SecureString -> plain text for the encryption CLI. The unmanaged BSTR that holds the secret is
+  # always zeroed and freed. The managed string it returns is not scrubbable (inherent to in-box PBKDF2).
+  param([Parameter(Mandatory = $true)][System.Security.SecureString]$Secret)
+  $bstr = [IntPtr]::Zero
+  try {
+    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secret)
+    return [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+  }
+  finally {
+    if ($bstr -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+  }
+}
+
 function Protect-SebSecureString {
   param(
     [Parameter(Mandatory = $true)][System.Security.SecureString]$Secret,
@@ -737,13 +762,15 @@ function Unprotect-SebSecureString {
 # Backup encryption. SQL Express cannot encrypt a backup itself, so the file is
 # encrypted after SQL writes it: compress -> encrypt -> copy.
 #
-# File layout: "SEBENC01" (8) | key id (16 ASCII hex) | IV (16) | AES-256-CBC
-# ciphertext | HMAC-SHA256 (32) over everything before it. Encrypt-then-MAC with
+# File layout v1 "SEBENC01" (8) | key id (16 ASCII hex) | IV (16) | AES-256-CBC
+# ciphertext | HMAC-SHA256 (32) over everything before it. v2 "SEBENC02" inserts
+# ctxLen (uint16 BE) | ctx right after the IV (the MAC covers it too). Encrypt-then-MAC with
 # separate keys derived from the data key, the same construction as the credential
 # seal. Streamed, pure .NET - no Add-Type, which application control can block.
 # =====================================================================
 
 $script:SebEncMagic = 'SEBENC01'
+$script:SebEncMagicV2 = 'SEBENC02'   # v1 plus an authenticated context block (ctxLen uint16 BE | ctx) before the ciphertext
 $script:SebEncHeaderLength = 40   # magic 8 + key id 16 + IV 16
 
 # The platform floor. Two members the encryption stands on first shipped in .NET Framework
@@ -810,8 +837,31 @@ function Get-SebStreamMac {
   finally { $mac.Dispose() }
 }
 
+# The context a SEBENC02 file carries: where the backup was taken (host, instance, database),
+# its plain file name and the hash of its sidecar. It sits inside the MAC, so a backup that is
+# relocated, substituted or renamed fails verification instead of restoring quietly.
+function Get-SebEncContextLine {
+  param([hashtable]$Ctx)
+  $vals = @()
+  foreach ($k in @('Host', 'Instance', 'Db', 'PlainName', 'SidecarHash')) {
+    $v = [string]$Ctx[$k]
+    if ($v.Contains('|') -or $v.Contains("`r") -or $v.Contains("`n")) { throw ('encryption context field {0} may not contain a pipe or a line break' -f $k) }
+    $vals += $v
+  }
+  return ('seb-ctx-v1|' + ($vals -join '|'))
+}
+
+function ConvertFrom-SebEncContextLine {
+  param([string]$Line)
+  $f = @($Line -split '\|')
+  if ($f.Count -ne 6 -or $f[0] -ne 'seb-ctx-v1') { throw 'the encryption context is not a seb-ctx-v1 line with 5 fields' }
+  return @{ Host = $f[1]; Instance = $f[2]; Db = $f[3]; PlainName = $f[4]; Sidecar = $f[5] }
+}
+
 function Protect-SebFile {
-  param([string]$Source, [string]$Destination, [byte[]]$Key)
+  param([string]$Source, [string]$Destination, [byte[]]$Key, [byte[]]$Context)
+  if ($null -eq $Context) { $Context = New-Object byte[] 0 }
+  if ($Context.Length -gt 65535) { throw 'the encryption context is longer than 65535 bytes' }
   $encKey = Get-SebSubKey -Master $Key -Label 'seb-file-enc-v1'
   $macKey = Get-SebSubKey -Master $Key -Label 'seb-file-mac-v1'
   $aes = [System.Security.Cryptography.Aes]::Create()
@@ -824,10 +874,12 @@ function Protect-SebFile {
     $aes.GenerateIV()
     $in = [System.IO.File]::OpenRead($Source)
     $out = New-Object System.IO.FileStream($Destination, [System.IO.FileMode]::Create, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-    $header = [byte[]]([System.Text.Encoding]::ASCII.GetBytes($script:SebEncMagic + (Get-SebKeyId $Key)) + $aes.IV)
+    $ctxLen = [byte[]]@(([int]($Context.Length -shr 8) -band 255), ([int]($Context.Length -band 255)))   # uint16 big-endian
+    $header = [byte[]]([System.Text.Encoding]::ASCII.GetBytes($script:SebEncMagicV2 + (Get-SebKeyId $Key)) + $aes.IV + $ctxLen + $Context)
     $out.Write($header, 0, $header.Length)
     $cs = New-Object System.Security.Cryptography.CryptoStream($out, $aes.CreateEncryptor(), [System.Security.Cryptography.CryptoStreamMode]::Write, $true)
     try { $in.CopyTo($cs, 1048576); $cs.FlushFinalBlock() } finally { $cs.Dispose() }
+    # The MAC runs over every byte written so far: magic | keyId | IV | ctxLen | ctx | ciphertext.
     $tag = Get-SebStreamMac -Stream $out -Length $out.Length -MacKey $macKey
     [void]$out.Seek(0, [System.IO.SeekOrigin]::End)
     $out.Write($tag, 0, $tag.Length)
@@ -845,6 +897,108 @@ function Protect-SebFile {
   }
 }
 
+# One spelling of a path, for COMPARING two paths only (never for opening a file). Relative paths resolve
+# against the PowerShell location; '.', '..', doubled separators, trailing dots and spaces, the \\?\ prefix and
+# 8.3 short names (for a path that exists) all fold into the plain form.
+function ConvertTo-SebCanonicalPath {
+  param([string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+  $bs = [string][char]92
+  $p = $Path.Replace('/', $bs)
+  if ($p.StartsWith($bs + $bs + '?' + $bs)) {
+    $p = $p.Substring(4)
+    if ($p.StartsWith('UNC' + $bs, [System.StringComparison]::OrdinalIgnoreCase)) { $p = $bs + $bs + $p.Substring(4) }
+  }
+  # Windows ignores trailing dots and spaces on a path segment ('.' and '..' are not such segments).
+  $p = (@($p.Split([char]92) | ForEach-Object { if ($_ -eq '.' -or $_ -eq '..') { $_ } else { $_.TrimEnd([char[]]@('.', ' ')) } })) -join $bs
+  try { $p = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p)) } catch { }
+  return $p.TrimEnd([char]92)
+}
+
+# The canonical form(s) of a path: as written, plus the folder behind it when it is a UNC to this host.
+# Both are kept because the share may be named one way and a file listed the other.
+function Get-SebPathForms {
+  param([string]$Path)
+  $plain = ConvertTo-SebCanonicalPath $Path
+  if ($plain -eq '') { return @() }
+  $forms = @($plain)
+  $local = ConvertTo-SebCanonicalPath ([string](Resolve-SebLocalShare -Root $plain))
+  if ($local -ne '' -and $local -ne $plain) { $forms += $local }
+  return $forms
+}
+
+# True when the path lies under the effective share root (whether or not it is in a valid slot).
+function Test-SebPathUnderShare {
+  param([string]$Path, [string]$SharePath)
+  $bs = [string][char]92
+  foreach ($p in @(Get-SebPathForms $Path)) {
+    foreach ($root in @(Get-SebPathForms $SharePath)) {
+      if ($p.StartsWith($root + $bs, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+  }
+  return $false
+}
+
+# The slot a backup file sits in, read from its PATH: only a file at exactly
+# <SharePath>\<host>\<instance>\<database>\<hourly|daily|diff|log>\<file> has one. Anchored under the
+# given share and a valid KIND folder - never a walk up from the file, which a deep or spoofed path could
+# steer. Anything else (a lone file, another layout) has no slot and returns $null. Both sides are compared
+# in canonical form, so an oddly spelled share path cannot switch the check off.
+function Resolve-SebExpectedFromPath {
+  param([string]$Path, [string]$SharePath)
+  if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($SharePath)) { return $null }
+  $bs = [string][char]92
+  foreach ($p in @(Get-SebPathForms $Path)) {
+    foreach ($root in @(Get-SebPathForms $SharePath)) {
+      if (-not $p.StartsWith($root + $bs, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+      $segs = @($p.Substring($root.Length + 1).Split([char]92))
+      if ($segs.Count -ne 5) { continue }
+      if (@('hourly', 'daily', 'diff', 'log') -notcontains $segs[3].ToLowerInvariant()) { continue }
+      return @{ Host = $segs[0]; Instance = $segs[1]; Db = $segs[2] }
+    }
+  }
+  return $null
+}
+
+# Compare an authenticated SEBENC02 context with what is actually in front of us; throw on any mismatch.
+# Called only after the MAC has verified, so the context can be believed. $Expected is the slot the file
+# sits in (Host/Instance/Db) or $null when it has none (a lone file) - the name and the sidecar are
+# checked either way.
+function Assert-SebEncContext {
+  param([string]$Source, [byte[]]$ContextBytes, [hashtable]$Expected, [switch]$Quiet)
+  $leaf = Split-Path -Leaf $Source
+  $ctx = $null
+  try { $ctx = ConvertFrom-SebEncContextLine -Line ([System.Text.Encoding]::UTF8.GetString($ContextBytes)) }
+  catch { throw ('{0} carries no readable backup context ({1}) and was not restored' -f $leaf, $_.Exception.Message) }
+  if ($null -ne $Expected) {
+    foreach ($k in @('Host', 'Instance', 'Db')) {
+      # Ordinal: -ine is culture-sensitive (sharp-s equals ss, a soft hyphen is ignored).
+      if ($Expected.ContainsKey($k) -and -not [string]::Equals([string]$ctx[$k], [string]$Expected[$k], [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw ('{0} was taken from {1} {2} but sits in {3} {4} - it was moved or substituted, and was not restored' -f $leaf, $k, $ctx[$k], $k, $Expected[$k])
+      }
+    }
+  }
+  elseif (-not $Quiet) {
+    Write-SebLog ('{0}: positional binding not verified (the file is not in the share layout); checking its name and sidecar only' -f $leaf) 'WARN'
+  }
+  $plain = $leaf
+  if ($plain -like '*.enc') { $plain = $plain.Substring(0, $plain.Length - 4) }
+  if ($plain -like '*.zip') { $plain = $plain.Substring(0, $plain.Length - 4) }
+  if (-not [string]::Equals($plain, [string]$ctx.PlainName, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw ('{0} was written as {1} but has been renamed - it was not restored' -f $leaf, $ctx.PlainName)
+  }
+  if ($ctx.Sidecar -ne '-') {
+    $meta = Get-SebSidecarName $Source
+    if (-not (Test-Path -LiteralPath $meta -PathType Leaf)) {
+      throw ('{0} is bound to a sidecar ({1}) that is missing - it was not restored' -f $leaf, (Split-Path -Leaf $meta))
+    }
+    $actual = Get-SebSha256Hex ([System.IO.File]::ReadAllBytes($meta))
+    if ($actual -cne ([string]$ctx.Sidecar).ToLowerInvariant()) {
+      throw ('{0}: its sidecar does not match the one it was written with - it was not restored' -f $leaf)
+    }
+  }
+}
+
 # The key id an encrypted file was written with, or '' for a file that is not one.
 function Get-SebEncryptedKeyId {
   param([string]$Path)
@@ -854,7 +1008,10 @@ function Get-SebEncryptedKeyId {
     $h = New-Object byte[] 24
     [void]$fs.Read($h, 0, 24)
     $text = [System.Text.Encoding]::ASCII.GetString($h)
-    if (-not $text.StartsWith($script:SebEncMagic, [System.StringComparison]::Ordinal)) { return '' }
+    $magic = $text.Substring(0, 8)
+    if ($magic -ceq $script:SebEncMagic) { }
+    elseif ($magic -ceq $script:SebEncMagicV2) { if ($fs.Length -lt ($script:SebEncHeaderLength + 2 + 32)) { return '' } }
+    else { return '' }
     return $text.Substring(8)
   }
   finally { $fs.Dispose() }
@@ -862,8 +1019,10 @@ function Get-SebEncryptedKeyId {
 
 # Verify the whole file, THEN decrypt: a tampered or truncated backup is refused before a
 # byte of it reaches RESTORE. Keyring is { keyId = [byte[]] }.
+# -VerifyOnly stops after the MAC and the context check: nothing is decrypted and no file is written (the
+# restore pre-checks every file of a chain this way before the first RESTORE).
 function Unprotect-SebFile {
-  param([string]$Source, [string]$Destination, [hashtable]$Keyring)
+  param([string]$Source, [string]$Destination, [hashtable]$Keyring, [hashtable]$Expected = $null, [switch]$SkipContextCheck, [switch]$VerifyOnly)
   $keyId = Get-SebEncryptedKeyId -Path $Source
   if ($keyId -eq '') { throw ('{0} is not an encrypted backup (or is damaged beyond reading its header)' -f (Split-Path -Leaf $Source)) }
   if ($null -eq $Keyring -or -not $Keyring.ContainsKey($keyId)) {
@@ -877,13 +1036,44 @@ function Unprotect-SebFile {
   try {
     $in = [System.IO.File]::OpenRead($Source)
     $bodyLength = $in.Length - 32
-    $expected = Get-SebStreamMac -Stream $in -Length $bodyLength -MacKey $macKey
+    $macCalc = Get-SebStreamMac -Stream $in -Length $bodyLength -MacKey $macKey
     $tag = New-Object byte[] 32
     [void]$in.Seek($bodyLength, [System.IO.SeekOrigin]::Begin)
     [void]$in.Read($tag, 0, 32)
-    if (-not (Test-SebFixedTimeEqual -Left $expected -Right $tag)) {
+    if (-not (Test-SebFixedTimeEqual -Left $macCalc -Right $tag)) {
       throw ('{0} failed its integrity check - it has been altered or damaged, and was not restored' -f (Split-Path -Leaf $Source))
     }
+    # Only now, with the MAC verified, is the layout trusted: v1 ciphertext starts at 40; v2 has
+    # ctxLen (uint16 BE) at 40 and the ciphertext after the context. The context is not compared
+    # to anything here - it only has to be authentic; the caller decides what it must say.
+    $mg = New-Object byte[] 8
+    [void]$in.Seek(0, [System.IO.SeekOrigin]::Begin)
+    [void]$in.Read($mg, 0, 8)
+    $cipherStart = $script:SebEncHeaderLength
+    if ([System.Text.Encoding]::ASCII.GetString($mg) -ceq $script:SebEncMagicV2) {
+      $cl = New-Object byte[] 2
+      [void]$in.Seek($script:SebEncHeaderLength, [System.IO.SeekOrigin]::Begin)
+      [void]$in.Read($cl, 0, 2)
+      $cipherStart = $script:SebEncHeaderLength + 2 + (([int]$cl[0] -shl 8) -bor [int]$cl[1])
+      if ($cipherStart -gt $bodyLength) { throw ('{0} has a malformed context block' -f (Split-Path -Leaf $Source)) }
+      # The MAC has passed, so the context is authentic - and only now is it compared with where this
+      # file actually is. Every refusal here happens before the output file is opened.
+      if (-not $SkipContextCheck) {
+        $ctxReadLen = $cipherStart - $script:SebEncHeaderLength - 2
+        if ($ctxReadLen -gt 0) {
+          $ctxBytes = New-Object byte[] $ctxReadLen
+          [void]$in.Read($ctxBytes, 0, $ctxBytes.Length)   # the stream is already positioned just after ctxLen
+          Assert-SebEncContext -Source $Source -ContextBytes $ctxBytes -Expected $Expected -Quiet:$VerifyOnly
+        }
+        elseif (-not $VerifyOnly) {
+          # An empty context (ctxLen 0) is a v2 file written before context binding was wired in. There is
+          # nothing to check, and the length is MAC-covered so it cannot be forged down to zero. Restore it,
+          # but say the binding was not verified - the same footing as a lone file with no slot.
+          Write-SebLog ('{0}: no authenticated context to verify (written before context binding) - restored without a slot, name or sidecar check' -f (Split-Path -Leaf $Source)) 'WARN'
+        }
+      }
+    }
+    if ($VerifyOnly) { return }
     $iv = New-Object byte[] 16
     [void]$in.Seek(24, [System.IO.SeekOrigin]::Begin)
     [void]$in.Read($iv, 0, 16)
@@ -896,7 +1086,8 @@ function Unprotect-SebFile {
     $cs = New-Object System.Security.Cryptography.CryptoStream($out, $aes.CreateDecryptor(), [System.Security.Cryptography.CryptoStreamMode]::Write, $true)
     try {
       $buf = New-Object byte[] 1048576
-      $left = $bodyLength - $script:SebEncHeaderLength
+      [void]$in.Seek($cipherStart, [System.IO.SeekOrigin]::Begin)
+      $left = $bodyLength - $cipherStart
       while ($left -gt 0) {
         $n = $in.Read($buf, 0, [int][math]::Min([long]$buf.Length, $left))
         if ($n -le 0) { throw 'the file ended early' }
@@ -909,7 +1100,7 @@ function Unprotect-SebFile {
   }
   catch {
     if ($null -ne $out) { $out.Dispose(); $out = $null }
-    Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+    if (-not $VerifyOnly) { Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue }
     throw
   }
   finally {
@@ -1190,6 +1381,38 @@ function Write-SebKeyring {
   $path = Get-SebKeyringPath
   Set-Content -LiteralPath $path -Value $blob -Encoding ASCII
   Set-SebSecretAcl $path
+}
+
+# A config that names no key takes the newest of these (by CreatedUtc) - the key import's rule, and -Setup's
+# for keys imported before there was a config. Returns whether it set one. EncryptBackups is not touched.
+function Set-SebActiveKeyIfNone {
+  param($Config, [object[]]$Escrows = @())
+  if ($Config.PSObject.Properties['ActiveKeyId'] -and [string]$Config.ActiveKeyId -ne '') { return $false }
+  if (@($Escrows).Count -eq 0) { return $false }
+  $newest = @($Escrows | Sort-Object CreatedUtc)[-1]
+  Add-Member -InputObject $Config -MemberType NoteProperty -Name 'ActiveKeyId' -Value ([string]$newest.KeyId) -Force
+  return $true
+}
+
+# The escrows in the config folder whose key this server really holds (it is in the keyring). A server that
+# never set up or imported a key has none.
+function Get-SebLocalKeyEscrows {
+  $files = @(Get-ChildItem -LiteralPath $script:SebConfigDir -Filter 'encryption-key-*.json' -File -ErrorAction SilentlyContinue)
+  if ($files.Count -eq 0) { return @() }
+  try { $ring = Read-SebKeyring }
+  catch {
+    Write-SebLog ('there is a key escrow here but the keyring cannot be read ({0}) - run -ImportEncryptionKey again' -f $_.Exception.Message) 'WARN'
+    return @()
+  }
+  $held = @()
+  foreach ($f in $files) {
+    try {
+      $escrow = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
+      if ($ring.ContainsKey([string]$escrow.KeyId)) { $held += $escrow }
+    }
+    catch { Write-SebLog ('ignoring an unreadable key escrow {0}' -f $f.Name) 'WARN' }
+  }
+  return $held
 }
 
 # The key new backups are encrypted with, from config and the keyring - or a clear refusal.
@@ -2704,6 +2927,59 @@ function Read-SebAlertSecretsFile {
   }
 }
 
+# Writes $Data to $Path as base64( DPAPI-Protect( UTF8( JSON ), no entropy, CurrentUser ) ).
+# CurrentUser on purpose: the elevated setup job writes it and the user's own app reads it
+# back across the UAC boundary under the same SID. No entropy, for the same reason.
+function Protect-SebCurrentUserJson {
+  param([hashtable]$Data, [string]$Path)
+  Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
+  $plain = [System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $Data -Compress))
+  try {
+    $sealed = [System.Security.Cryptography.ProtectedData]::Protect($plain, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    [System.IO.File]::WriteAllText($Path, [Convert]::ToBase64String($sealed), (New-Object System.Text.UTF8Encoding($false)))
+  }
+  finally { [System.Array]::Clear($plain, 0, $plain.Length) }
+}
+
+# Writes the recovery key to the out-file and reads it back through DPAPI to prove the app
+# will be able to. Called BEFORE anything is persisted, so a failure leaves nothing behind.
+function Write-SebRecoveryKeyFile {
+  param([string]$RecoveryText, [string]$OutFile)
+  Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
+  try {
+    $dir = Split-Path -Parent $OutFile
+    if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir -PathType Container)) { throw ('the folder {0} does not exist' -f $dir) }
+    Protect-SebCurrentUserJson -Data @{ RecoveryKey = $RecoveryText } -Path $OutFile
+    $raw = ([System.IO.File]::ReadAllText($OutFile)).Trim()
+    $bytes = [System.Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($raw), $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    $back = ([System.Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json).RecoveryKey
+    if ([string]$back -cne $RecoveryText) { throw 'the file read back does not hold the key that was written' }
+  }
+  catch { throw ('could not write/verify the recovery-key out-file {0}: {1}' -f $OutFile, $_.Exception.Message) }
+}
+# The one-time recovery key output of -SetupEncryption / -RotateKey. With an out-file the
+# key goes only to the file (already written by Write-SebRecoveryKeyFile) - never to stdout, which the elevated job's log captures.
+function Write-SebRecoveryKeyOutput {
+  param([string]$RecoveryText, [string]$KeyId, [bool]$OnShare, [string]$OutFile = '')
+  if (-not [string]::IsNullOrWhiteSpace($OutFile)) {
+    Write-Host ''
+    Write-Host '== The recovery key was handed to the app (protected for this Windows user). =='
+    if (-not $OnShare) { Write-Host '   (the key escrow will be copied to the share by the next backup pass)' }
+    Write-Host (ConvertTo-Json @{ Ok = $true; KeyId = $KeyId; EscrowOnShare = $OnShare } -Compress)
+    return
+  }
+  Write-Host ''
+  Write-Host '== RECOVERY KEY - write it down or store it in a password manager NOW ===='
+  Write-Host ''
+  Write-Host ('   ' + $RecoveryText)
+  Write-Host ''
+  Write-Host '   It is shown once and stored nowhere. With it, or the passphrase, a rebuilt server'
+  Write-Host '   can restore these backups (-ImportEncryptionKey). Without either, nobody can.'
+  Write-Host '========================================================================='
+  if (-not $OnShare) { Write-Host '   (the key escrow will be copied to the share by the next backup pass)' }
+  Write-Host (ConvertTo-Json @{ Ok = $true; KeyId = $KeyId; RecoveryKey = $RecoveryText; EscrowOnShare = $OnShare } -Compress)
+}
+
 function Show-SebOffsiteStatus {
   $config = Read-SebConfig
   $os = Get-SebOffsiteConfig $config
@@ -3132,12 +3408,33 @@ function Expand-SebFile {
   finally { $zip.Dispose() }
 }
 
+# The slot an encrypted restore source must sit in, from where it is under the share ($null for a lone file
+# outside the share). Three cases: a valid slot (checked), under the share but in no valid slot (refused once
+# established - it was moved), wholly outside the share (name + sidecar only).
+function Get-SebEncRestoreExpected {
+  param([string]$File, [string]$SharePath)
+  $expected = Resolve-SebExpectedFromPath -Path $File -SharePath $SharePath
+  # Unconditional, and deliberately NOT gated on the EncryptBackups toggle or "established" state: this runs only
+  # for a .enc file being restored, and a .enc that sits UNDER the share but in no valid slot was relocated there -
+  # a relocation attack whether or not encryption is currently switched on. A file wholly OUTSIDE the share is a
+  # lone file ($expected stays $null, no throw) and is still checked by its name and sidecar.
+  if ($null -eq $expected -and (Test-SebPathUnderShare -Path $File -SharePath $SharePath)) {
+    throw ('{0} is under the backup share but not in a recognized <host>\<instance>\<database>\<kind> slot - it was moved, and was not restored' -f (Split-Path -Leaf $File))
+  }
+  return $expected
+}
+
 # Ensure a local PLAIN backup file to restore from: a .zip source is expanded into StagingDir
 # and the plain path returned; a plain source is returned unchanged (no copy, no decompress).
 # The expanded file lands in StagingDir so it is readable by the SQL service account (the same
 # account RESTORE runs as) and is cleaned up by the caller after the restore.
 function Resolve-SebRestoreSource {
-  param([string]$File, [string]$StagingDir, [hashtable]$Keyring)
+  param([string]$File, [string]$StagingDir, [hashtable]$Keyring, [string]$SharePath = '', [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false, [hashtable]$ExpectedSlot = $null)
+  # While encryption is on a plain or .zip source has no authentication at all: it could be
+  # a substituted file. Refuse it unless the operator says so (-AllowUnencryptedSource).
+  if ($Established -and -not $AllowUnencryptedSource -and $File -notlike '*.enc') {
+    throw ('{0} is not encrypted, and encryption is on (or a key was imported) for this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $File))
+  }
   if ($File -notlike '*.zip' -and $File -notlike '*.enc') { return $File }
   if (-not (Test-Path -LiteralPath $StagingDir)) { [void](New-Item -ItemType Directory -Path $StagingDir -Force) }
   $current = $File
@@ -3151,7 +3448,11 @@ function Resolve-SebRestoreSource {
       catch { throw ('{0} is encrypted, and the keys are readable only by administrators - run this from an elevated console' -f (Split-Path -Leaf $File)) }
     }
     $decrypted = Join-Path $StagingDir ([System.IO.Path]::GetFileNameWithoutExtension($current))   # strips .enc
-    Unprotect-SebFile -Source $current -Destination $decrypted -Keyring $Keyring
+    # A caller that knows which database it asked for says so ($ExpectedSlot). Otherwise the slot comes from
+    # where the file sits under the share; a file outside the share layout has none.
+    $expected = $ExpectedSlot
+    if ($null -eq $expected) { $expected = Get-SebEncRestoreExpected -File $current -SharePath $SharePath }
+    Unprotect-SebFile -Source $current -Destination $decrypted -Keyring $Keyring -Expected $expected
     $current = $decrypted
   }
   if ($current -like '*.zip') {
@@ -3170,7 +3471,10 @@ function Resolve-SebRestoreSource {
 # so every compressed set in the restore window read as "SQL cannot read this file".
 # The caller removes .TempDir (Remove-SebRestoreSource) when done.
 function Get-SebRestoreSource {
-  param($Connection, [string]$File)
+  param($Connection, [string]$File, [string]$SharePath = '', [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false)
+  if ($Established -and -not $AllowUnencryptedSource -and $File -notlike '*.enc') {
+    throw ('{0} is not encrypted, and encryption is on (or a key was imported) for this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $File))
+  }
   $dir = Join-Path $env:TEMP ('seb-restore-' + [Guid]::NewGuid().ToString('N'))
   if ($File -like '*.zip' -or $File -like '*.enc') {
     [void](New-Item -ItemType Directory -Path $dir -Force)
@@ -3180,7 +3484,7 @@ function Get-SebRestoreSource {
       catch { Write-SebLog ('could not grant the SQL service account read on the restore temp folder: {0}' -f $_.Exception.Message) 'WARN' }
     }
   }
-  try { $source = Resolve-SebRestoreSource -File $File -StagingDir $dir }
+  try { $source = Resolve-SebRestoreSource -File $File -StagingDir $dir -SharePath $SharePath -Established $Established -AllowUnencryptedSource $AllowUnencryptedSource }
   catch {
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
     throw
@@ -3331,14 +3635,19 @@ function Save-SebCopyOrPend {
 # is injectable for testing; it defaults to a real RESTORE HEADERONLY of the plain file.
 function Get-SebPublishSet {
   param($Connection, [string]$StagedPlain, [string]$PlainName, [string]$Kind, [bool]$Compress, [scriptblock]$HeaderReader,
-        [bool]$Encrypt = $false, [byte[]]$EncryptKey)
+        [bool]$Encrypt = $false, [byte[]]$EncryptKey,
+        [string]$HostName = '', [string]$InstanceLabel = '', [string]$Database = '', [string]$PlainBackupName = '')
   if (-not $Compress -and -not $Encrypt) {
     return @([pscustomobject]@{ Src = $StagedPlain; Name = $PlainName })
   }
   if (-not $HeaderReader) { $HeaderReader = { param($c, $f, $k) Get-SebRestoreHeaderFacts -Connection $c -File $f -Kind $k } }
+  if ([string]::IsNullOrEmpty($PlainBackupName)) { $PlainBackupName = $PlainName }
   # Facts from the PLAIN file: neither a .zip nor ciphertext can be read by RESTORE
   # HEADERONLY, so the sidecar is the catalogue's only view of what is inside.
   $facts = & $HeaderReader $Connection $StagedPlain $Kind
+  # The sidecar bytes are built ONCE, before anything is encrypted: their hash is bound into the
+  # encrypted file's context, and the very same bytes are what is written to disk below.
+  $sidecarBytes = [System.Text.Encoding]::ASCII.GetBytes([string](Get-SebSidecarJson -Facts $facts))
   $src = $StagedPlain
   $name = $PlainName
   if ($Compress) {
@@ -3351,13 +3660,30 @@ function Get-SebPublishSet {
     # Compress first, then encrypt: ciphertext does not compress. The zip was only ever a
     # step on the way - it is not published, so it goes as soon as its .enc exists.
     $stagedEnc = $src + '.enc'
-    Protect-SebFile -Source $src -Destination $stagedEnc -Key $EncryptKey
+    # Host/instance/db are the same safe names that form the share folders, so the restore side's
+    # path-derived slot equals what is bound here.
+    $ctxLine = Get-SebEncContextLine -Ctx @{
+      Host = (Get-SebSafeName $HostName); Instance = (Get-SebSafeName $InstanceLabel); Db = (Get-SebSafeName $Database)
+      PlainName = $PlainBackupName; SidecarHash = (Get-SebSha256Hex $sidecarBytes)
+    }
+    $ctxBytes = [System.Text.Encoding]::UTF8.GetBytes($ctxLine)
+    # Guard: a context that does not survive the byte round trip would make this backup unrestorable.
+    $ctxBack = [System.Text.Encoding]::UTF8.GetString($ctxBytes)
+    if ($ctxBack -cne $ctxLine) {
+      $badField = 'context'
+      foreach ($fk in @(@('Host', $HostName), @('Instance', $InstanceLabel), @('Database', $Database), @('PlainName', $PlainBackupName))) {
+        $fv = [string]$fk[1]
+        if ([System.Text.Encoding]::UTF8.GetString([System.Text.Encoding]::UTF8.GetBytes($fv)) -cne $fv) { $badField = $fk[0]; break }
+      }
+      throw ('the encryption context field {0} does not survive UTF-8 encoding - the backup would not be restorable' -f $badField)
+    }
+    Protect-SebFile -Source $src -Destination $stagedEnc -Key $EncryptKey -Context $ctxBytes
     if ($Compress) { Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue }
     $src = $stagedEnc
     $name = $name + '.enc'
   }
   $stagedMeta = Get-SebSidecarName $src
-  Set-Content -LiteralPath $stagedMeta -Value (Get-SebSidecarJson -Facts $facts) -Encoding ASCII
+  [System.IO.File]::WriteAllBytes($stagedMeta, $sidecarBytes)   # byte-exact: what was hashed is what lands
   return @(
     [pscustomobject]@{ Src = $src;        Name = $name }
     [pscustomobject]@{ Src = $stagedMeta; Name = (Get-SebSidecarName $name) }
@@ -3429,12 +3755,24 @@ function Get-SebMutex {
   # operator does not. Fall back rather than refuse to run by hand.
   # -WaitSeconds: the data pass waits out a short log pass instead of losing its whole
   # interval (at boot the two tasks fire together); the 15-minute log pass keeps 0.
-  param([int]$WaitSeconds = 0, [string]$Name = 'SqlExpressBackup')
+  # -Shared: for a lock held across accounts (SYSTEM's scheduled run and an administrator's own). It is created
+  # open to both, and one this account may not open counts as held - never side-stepped through Local\.
+  param([int]$WaitSeconds = 0, [string]$Name = 'SqlExpressBackup', [switch]$Shared)
+  $security = $null
+  if ($Shared) {
+    $security = New-Object System.Security.AccessControl.MutexSecurity
+    foreach ($sid in @('S-1-5-18', 'S-1-5-32-544', [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)) {
+      $security.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier($sid)), 'FullControl', 'Allow')))
+    }
+  }
   foreach ($prefix in @('Global\', 'Local\')) {
     $mutex = $null
     try {
       $created = $false
-      $mutex = New-Object System.Threading.Mutex($true, ($prefix + $Name), [ref]$created)
+      # .NET Core (PowerShell 7) has no constructor that takes the security; MutexAcl is its way to do the same.
+      if ($null -ne $security -and $PSVersionTable.PSEdition -eq 'Core') { $mutex = [System.Threading.MutexAcl]::Create($true, ($prefix + $Name), [ref]$created, $security) }
+      elseif ($null -ne $security) { $mutex = New-Object System.Threading.Mutex($true, ($prefix + $Name), [ref]$created, $security) }
+      else { $mutex = New-Object System.Threading.Mutex($true, ($prefix + $Name), [ref]$created) }
       if (-not $created) {
         $held = $mutex.WaitOne([TimeSpan]::FromSeconds($WaitSeconds))
         if (-not $held) { $mutex.Dispose(); return $null }
@@ -3449,6 +3787,8 @@ function Get-SebMutex {
       return $mutex
     }
     catch {
+      $denied = ($_.Exception -is [System.UnauthorizedAccessException]) -or ($_.Exception.InnerException -is [System.UnauthorizedAccessException])
+      if ($Shared -and $denied) { return $null }
       continue
     }
   }
@@ -3630,7 +3970,7 @@ FROM sys.databases AS d
         # The anchor is the log chain's base. If the share refuses it, record and keep it
         # (do not orphan it) and still take the log: the base is safe locally, and the anchor
         # and the log then drain to the share together on the next run.
-        foreach ($art in @(Get-SebPublishSet -Connection $Connection -StagedPlain $anchorStaged -PlainName $anchorName -Kind 'full' -Compress $Compress -Encrypt $Encrypt -EncryptKey $EncryptKey)) {
+        foreach ($art in @(Get-SebPublishSet -Connection $Connection -StagedPlain $anchorStaged -PlainName $anchorName -Kind 'full' -Compress $Compress -Encrypt $Encrypt -EncryptKey $EncryptKey -HostName $HostName -InstanceLabel $InstanceLabel -Database $db -PlainBackupName $anchorName)) {
           Save-SebCopyOrPend -Staged $art.Src -Dest (Join-Path $anchorDir $art.Name) -Database $db -Kind 'hourly' -PendingList $pendingList -NoHash:$NoHash
         }
         if ($Compress -or $Encrypt) { Remove-Item -LiteralPath $anchorStaged -Force -ErrorAction SilentlyContinue }
@@ -3640,7 +3980,7 @@ FROM sys.databases AS d
       # BACKUP LOG has already truncated the chain, so a refused copy must not throw the .trn
       # away: record it and keep it staged for the next run's drain instead of losing the
       # interval. A pending copy is not a per-database failure - the log itself was taken.
-      foreach ($art in @(Get-SebPublishSet -Connection $Connection -StagedPlain $logStaged -PlainName $logName -Kind 'log' -Compress $Compress -Encrypt $Encrypt -EncryptKey $EncryptKey)) {
+      foreach ($art in @(Get-SebPublishSet -Connection $Connection -StagedPlain $logStaged -PlainName $logName -Kind 'log' -Compress $Compress -Encrypt $Encrypt -EncryptKey $EncryptKey -HostName $HostName -InstanceLabel $InstanceLabel -Database $db -PlainBackupName $logName)) {
         Save-SebCopyOrPend -Staged $art.Src -Dest (Join-Path $logDir $art.Name) -Database $db -Kind 'log' -PendingList $pendingList -NoHash:$NoHash
       }
       if ($Compress -or $Encrypt) { Remove-Item -LiteralPath $logStaged -Force -ErrorAction SilentlyContinue }
@@ -3885,7 +4225,7 @@ GROUP BY database_id
           $destDir = Get-SebBackupPath -Root $Config.SharePath -HostName $hostName -InstanceLabel $instanceLabel -Database $database -Kind $destKind
           Write-SebStage -Database $database -Stage ('copy-' + $kind)
           $copyOk = $true
-          foreach ($art in @(Get-SebPublishSet -Connection $connection -StagedPlain $staged -PlainName $fileName -Kind $kind -Compress $compress -Encrypt $encrypt -EncryptKey $encryptKey)) {
+          foreach ($art in @(Get-SebPublishSet -Connection $connection -StagedPlain $staged -PlainName $fileName -Kind $kind -Compress $compress -Encrypt $encrypt -EncryptKey $encryptKey -HostName $hostName -InstanceLabel $instanceLabel -Database $database -PlainBackupName $fileName)) {
             $dest = Join-Path $destDir $art.Name
             try {
               Copy-SebVerified -Source $art.Src -Destination $dest -NoHash:$noHash
@@ -3962,7 +4302,7 @@ GROUP BY database_id
             -HourlyKeep ([int]$Config.HourlyKeep) -DailyKeepDays ([int]$Config.DailyKeepDays)
 
           Write-SebStage -Database $database -Stage 'copy'
-          $publishSet = @(Get-SebPublishSet -Connection $connection -StagedPlain $staged -PlainName $fileName -Kind $kind -Compress $compress -Encrypt $encrypt -EncryptKey $encryptKey)
+          $publishSet = @(Get-SebPublishSet -Connection $connection -StagedPlain $staged -PlainName $fileName -Kind $kind -Compress $compress -Encrypt $encrypt -EncryptKey $encryptKey -HostName $hostName -InstanceLabel $instanceLabel -Database $database -PlainBackupName $fileName)
           $targets = @(@{ Dir = $hourlyDir; Kind = 'hourly' })
           if ($plan.PromoteToDaily) { $targets += @{ Dir = $dailyDir; Kind = 'daily' } }
 
@@ -4562,7 +4902,13 @@ function Invoke-SebSetup {
   # host without its key id (every pass then failed). Setup's own values still win.
   $previousConfig = $null
   if (Test-Path -LiteralPath (Get-SebConfigPath)) { try { $previousConfig = Read-SebConfig } catch { } }
-  Write-SebConfig (Merge-SebPreservedConfig -New $newConfig -Previous $previousConfig)
+  $finalConfig = Merge-SebPreservedConfig -New $newConfig -Previous $previousConfig
+  # A key imported before this server had a config is still its key: recording it keeps plaintext refused.
+  if (Set-SebActiveKeyIfNone -Config $finalConfig -Escrows @(Get-SebLocalKeyEscrows)) {
+    Write-SebLog ('recorded the encryption key {0} this server already holds' -f $finalConfig.ActiveKeyId)
+  }
+  Write-SebConfig $finalConfig
+  Write-SebImportedKeyGateWarning -Config $finalConfig
 
   Write-Host ''
   Write-Host ('Setup complete. Config in {0}' -f $script:SebConfigDir)
@@ -4942,11 +5288,65 @@ function Write-SebCheck {
 # about what the operation needs. config.json is deliberately locked to SYSTEM and
 # Administrators because it holds sealed credentials; public.json carries the same
 # instance and share paths for exactly this kind of reader.
+# The two encryption fields from config.json or public.json (both carry them), defaulting to
+# off / none when absent so a never-encrypted instance reads cleanly. Set says whether EncryptBackups was
+# ever written: "never set" (a rebuilt server after -ImportEncryptionKey) is not "switched off".
+function Get-SebEncryptionMarker {
+  param($Source)
+  $enc = $false; $id = ''; $set = $false
+  if ($null -ne $Source) {
+    if ($Source.PSObject.Properties['EncryptBackups'] -and $null -ne $Source.EncryptBackups) { $enc = [bool]$Source.EncryptBackups; $set = $true }
+    if ($Source.PSObject.Properties['ActiveKeyId'] -and $null -ne $Source.ActiveKeyId) { $id = [string]$Source.ActiveKeyId }
+  }
+  return [pscustomobject]@{ Encrypt = $enc; KeyId = $id; Set = $set }
+}
+
+# Encryption is "established" once it was switched on or a key was ever made. Restore (T8)
+# reads this to refuse plaintext/unauthenticated sets - from public.json, without elevation.
+function Test-SebEncryptionEstablished {
+  param($Context)
+  if ($null -eq $Context) { return $false }
+  $m = Get-SebEncryptionMarker $Context
+  return ($m.Encrypt -or $m.KeyId -ne '')
+}
+
+# The refuse-unencrypted GATE, from the local public.json/config, which a share-writer cannot change. On while
+# encryption is switched on, and on a server that holds a key but has never had the setting written (rebuilt,
+# key imported). Not merely "a key exists": -EncryptBackups Off keeps the key, and an operator who deliberately
+# went back to plaintext must be able to restore those new backups.
+function Test-SebRefuseUnencrypted {
+  param($Context)
+  if ($null -eq $Context) { return $false }
+  $m = Get-SebEncryptionMarker $Context
+  if ($m.Encrypt) { return $true }
+  return (-not $m.Set -and $m.KeyId -ne '')
+}
+
+# A key and no EncryptBackups setting turns the refusal on while backups stay plaintext. Nothing else would
+# say so, so the key import and -Setup do, with the way out for both kinds of server. $null = no config yet.
+function Write-SebImportedKeyGateWarning {
+  param($Config)
+  if ($null -ne $Config) {
+    $m = Get-SebEncryptionMarker $Config
+    if ($m.Set -or $m.KeyId -eq '') { return }
+  }
+  Write-SebLog ('this server holds an imported backup key and encryption has not been switched on or off here: new backups are NOT encrypted, yet restore refuses unencrypted backups, its own included. Rebuilding after a disaster: run -Reschedule -EncryptBackups On. To keep backing up unencrypted and restore those as before: run -Reschedule -EncryptBackups Off.') 'WARN'
+}
+
+# The restore context carries EncryptBackups as $null when it was never written, so the gate can tell.
+function New-SebRestoreContextObject {
+  param($Source)
+  $m = Get-SebEncryptionMarker $Source
+  $enc = $null
+  if ($m.Set) { $enc = $m.Encrypt }
+  return [pscustomobject]@{ DataSource = [string]$Source.DataSource; SharePath = [string]$Source.SharePath; EncryptBackups = $enc; ActiveKeyId = $m.KeyId }
+}
+
 function Read-SebRestoreContext {
   $ctx = $null
   try {
     $cfg = Read-SebConfig
-    $ctx = [pscustomobject]@{ DataSource = [string]$cfg.DataSource; SharePath = [string]$cfg.SharePath }
+    $ctx = New-SebRestoreContextObject $cfg
   }
   catch {
     $p = Get-SebPublicPath
@@ -4954,7 +5354,7 @@ function Read-SebRestoreContext {
       throw 'no configuration found. Run -Setup first, or start the console as an administrator if the settings exist but cannot be read.'
     }
     $j = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
-    $ctx = [pscustomobject]@{ DataSource = [string]$j.DataSource; SharePath = [string]$j.SharePath }
+    $ctx = New-SebRestoreContextObject $j
   }
   # -SharePath on a restore mode reads backups from another folder with the share's layout -
   # the one -FetchOffsite fills from the immutable copy when the real share is gone.
@@ -4993,7 +5393,7 @@ function Resolve-SebLocalShare {
 }
 
 function Get-SebRestoreCatalogue {
-  param([string]$Root)
+  param([string]$Root, [bool]$Established = $false, [bool]$AllowUnencrypted = $true)
   $sets = @()
   if ([string]::IsNullOrWhiteSpace($Root)) { return $sets }
   # Prefer the UNC, because that is what the scheduler writes and what the operator
@@ -5005,6 +5405,10 @@ function Get-SebRestoreCatalogue {
   catch { return $sets }
   # <root>\<host>\<instance>\<database>\<kind>\<db>_<stamp>.bak (or .bak.zip, compressed)
   foreach ($f in @(Get-ChildItem -LiteralPath $Root -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.bak(\.zip)?(\.enc)?$' })) {
+    if ($Established -and -not $AllowUnencrypted -and $f.Name -notlike '*.enc') {
+      Write-SebLog ('excluding {0} from the restore set: not encrypted, and encryption is on (or a key was imported) - use -AllowUnencryptedSource to include it' -f $f.Name) 'WARN'
+      continue
+    }
     $kind = Split-Path -Leaf (Split-Path -Parent $f.FullName)
     $db = Split-Path -Leaf (Split-Path -Parent (Split-Path -Parent $f.FullName))
     $stamp = Get-SebStampFromName -Name $f.Name -Fallback $f.LastWriteTime
@@ -5226,12 +5630,19 @@ function Get-SebFactsForFile {
 # into a catalogue for Get-SebRestorePlan. Fulls live in hourly/ and daily/, diffs in
 # diff/, logs in log/.
 function Get-SebPointCatalogue {
-  param($Connection, [string]$Root, [string]$HostName, [string]$InstanceLabel, [string]$Database)
+  param($Connection, [string]$Root, [string]$HostName, [string]$InstanceLabel, [string]$Database, [bool]$Established = $false, [bool]$AllowUnencrypted = $true, $ExcludedCount = $null)  # optional [ref] counter
   $cat = New-Object System.Collections.ArrayList
   $map = @{ hourly = 'full'; daily = 'full'; diff = 'diff'; log = 'log' }
   foreach ($folderKind in $map.Keys) {
     $dir = Get-SebBackupPath -Root $Root -HostName $HostName -InstanceLabel $InstanceLabel -Database $Database -Kind $folderKind
     foreach ($fact in @(Get-SebFolderFacts -Directory $dir)) {
+      # Only the restore set is narrowed: a non-.enc file here is a downgrade/substitution risk once
+      # encryption is on. (.enc v1 and v2 both stay - a mixed chain is legitimate.)
+      if ($Established -and -not $AllowUnencrypted -and $fact.FullName -notlike '*.enc') {
+        Write-SebLog ('excluding {0} from the restore set: not encrypted, and encryption is on (or a key was imported) - use -AllowUnencryptedSource to include it' -f (Split-Path -Leaf $fact.FullName)) 'WARN'
+        if ($null -ne $ExcludedCount) { $ExcludedCount.Value = [int]$ExcludedCount.Value + 1 }
+        continue
+      }
       try {
         $h = Get-SebFactsForFile -Connection $Connection -File $fact.FullName -Kind $map[$folderKind]
         if ($null -ne $h) { [void]$cat.Add($h) }
@@ -5366,12 +5777,16 @@ function Invoke-SebRestoreToPoint {
   param($Connection, [string]$Root, [string]$HostName, [string]$InstanceLabel,
         [string]$Database, [string]$RestoreAs, [datetime]$StopAt,
         [string]$DataDir, [string]$LogDir, [string]$WorkDir = '',
-        [bool]$Replace = $false, [bool]$CloseConnections = $false)
-  $cat = @(Get-SebPointCatalogue -Connection $Connection -Root $Root -HostName $HostName -InstanceLabel $InstanceLabel -Database $Database)
+        [bool]$Replace = $false, [bool]$CloseConnections = $false,
+        [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false)
+  # The slot that was asked for, in the share's own folder names: every file of the chain must be bound to it,
+  # whatever its path says.
+  $slot = @{ Host = (Get-SebSafeName $HostName); Instance = (Get-SebSafeName $InstanceLabel); Db = (Get-SebSafeName $Database) }
+  $cat = @(Get-SebPointCatalogue -Connection $Connection -Root $Root -HostName $HostName -InstanceLabel $InstanceLabel -Database $Database -Established $Established -AllowUnencrypted $AllowUnencryptedSource)
   $plan = Get-SebRestorePlan -Catalogue $cat -StopAt $StopAt
   if ($plan.Error) { throw ('cannot restore to that point in time: ' + $plan.Error) }
   [void](Invoke-SebRestoreSteps -Connection $Connection -Steps $plan.Steps -RestoreAs $RestoreAs -DataDir $DataDir -LogDir $LogDir `
-    -WorkDir $WorkDir -Replace $Replace -CloseConnections $CloseConnections)
+    -WorkDir $WorkDir -Replace $Replace -CloseConnections $CloseConnections -SharePath $Root -Established $Established -AllowUnencryptedSource $AllowUnencryptedSource -ExpectedSlot $slot)
 }
 
 # Impure. Run an ordered restore plan (Get-SebRestorePlan or Get-SebLatestRestorePlan) into
@@ -5379,12 +5794,33 @@ function Invoke-SebRestoreToPoint {
 # Returns the full step's file list (sizes included) for callers that need it afterwards.
 function Invoke-SebRestoreSteps {
   param($Connection, [object[]]$Steps, [string]$RestoreAs, [string]$DataDir, [string]$LogDir,
-        [string]$WorkDir = '', [bool]$Replace = $false, [bool]$CloseConnections = $false, [scriptblock]$BeforeRestore)
+        [string]$WorkDir = '', [bool]$Replace = $false, [bool]$CloseConnections = $false, [scriptblock]$BeforeRestore, [string]$SharePath = '', [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false, [hashtable]$ExpectedSlot = $null)
   $decompRoot = $WorkDir
   if ([string]::IsNullOrWhiteSpace($decompRoot)) { $decompRoot = $env:TEMP }
   $decompDir = Join-Path $decompRoot ('seb-restore-' + [Guid]::NewGuid().ToString('N'))
   $plan = [pscustomobject]@{ Steps = @($Steps) }
   try {
+
+    # Verify EVERY file of the chain (MAC + bound context) before the first RESTORE: a refusal on a later step
+    # (a relocated log, a pre-4.7.2 host, any tamper) must not arrive after the full step already ran - with
+    # -Replace that would leave the target database in RESTORING. The real resolve below re-verifies as it
+    # decrypts, which is cheap beside RESTORE.
+    $preRing = $null
+    foreach ($pre in @($plan.Steps)) {
+      $preFile = [string]$pre.File
+      if ($Established -and -not $AllowUnencryptedSource -and $preFile -notlike '*.enc') {
+        throw ('{0} is not encrypted, and encryption is on (or a key was imported) for this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $preFile))
+      }
+      if ($preFile -notlike '*.enc') { continue }
+      if ($null -eq $preRing) {
+        Assert-SebDotNet
+        try { $preRing = Read-SebKeyring }
+        catch { throw ('{0} is encrypted, and the keys are readable only by administrators - run this from an elevated console' -f (Split-Path -Leaf $preFile)) }
+      }
+      $preExpected = $ExpectedSlot
+      if ($null -eq $preExpected) { $preExpected = Get-SebEncRestoreExpected -File $preFile -SharePath $SharePath }
+      Unprotect-SebFile -Source $preFile -Destination '' -Keyring $preRing -Expected $preExpected -VerifyOnly
+    }
 
     # A compressed source is expanded into $decompDir and RESTORE reads the plain file AS THE
     # SQL SERVICE ACCOUNT, which cannot read an operator temp folder. Grant that account read
@@ -5403,7 +5839,7 @@ function Invoke-SebRestoreSteps {
     }
 
     $fullStep = $plan.Steps | Where-Object { $_.Kind -eq 'full' } | Select-Object -First 1
-    $fullFile = Resolve-SebRestoreSource -File $fullStep.File -StagingDir $decompDir
+    $fullFile = Resolve-SebRestoreSource -File $fullStep.File -StagingDir $decompDir -SharePath $SharePath -Established $Established -AllowUnencryptedSource $AllowUnencryptedSource -ExpectedSlot $ExpectedSlot
     $fullInfo = Get-SebRestoreInspect -Connection $Connection -Path $fullFile
     if (-not $fullInfo.Readable -or @($fullInfo.Files).Count -eq 0) {
       throw ('cannot read the file list for {0}: {1}' -f $fullStep.File, $fullInfo.ReadReason)
@@ -5431,7 +5867,7 @@ function Invoke-SebRestoreSteps {
       $moves = @()
       if ($step.Kind -eq 'full') { $moves = @(Get-SebRestoreMoveClauses -Files $fullInfo.Files -TargetName $RestoreAs -DataDir $DataDir -LogDir $LogDir) }
       $stepSource = $step.File
-      if ($step.Kind -eq 'full') { $stepSource = $fullFile } else { $stepSource = Resolve-SebRestoreSource -File $step.File -StagingDir $decompDir }
+      if ($step.Kind -eq 'full') { $stepSource = $fullFile } else { $stepSource = Resolve-SebRestoreSource -File $step.File -StagingDir $decompDir -SharePath $SharePath -Established $Established -AllowUnencryptedSource $AllowUnencryptedSource -ExpectedSlot $ExpectedSlot }
       $sql = Get-SebRestoreStepSql -Step $step -RestoreAs $RestoreAs -Replace $Replace -MoveClauses $moves -SourceFile $stepSource
       Invoke-SebSqlNonQuery -Connection $Connection -Sql $sql
     }
@@ -5484,6 +5920,21 @@ function Get-SebLatestRestorePlan {
   }
   $steps[$steps.Count - 1].Recovery = $true
   return [pscustomobject]@{ Steps = @($steps.ToArray()); RecoveredTo = $recoveredTo }
+}
+
+# Pure. The restore test's plan, with the reason when the encrypted-only catalogue left nothing usable:
+# $Excluded is how many plaintext sets the gate dropped. A plan that does exist but was built with sets
+# excluded carries a Note, so the operator knows the newest chain may be a stale encrypted one.
+function Resolve-SebRestoreTestPlan {
+  param([object[]]$Catalogue = @(), [int]$Excluded = 0)
+  $plan = Get-SebLatestRestorePlan -Catalogue $Catalogue
+  if ($Excluded -le 0) { return $plan }
+  $why = ('{0} plaintext backup set(s) were excluded because encryption is on (or a key was imported)' -f $Excluded)
+  if ($plan.Error) {
+    return [pscustomobject]@{ Error = ('{0}, and no usable encrypted chain is available yet ({1}) - take an encrypted full backup, or pass -AllowUnencryptedSource' -f $why, $plan.Error) }
+  }
+  $plan | Add-Member -NotePropertyName Note -NotePropertyValue ($why + '; this test covers the newest encrypted chain only (pass -AllowUnencryptedSource to include them)') -Force
+  return $plan
 }
 
 # Pure. Which database to test: never tested first, then the longest ago, ties by name.
@@ -5542,8 +5993,25 @@ function Remove-SebRestoreTestDatabase {
   Invoke-SebSqlNonQuery -Connection $Connection -Sql ("IF DB_ID({0}) IS NOT NULL DROP DATABASE {1}" -f $lit, $q)
 }
 
-# Impure. Test one database. Never throws: every outcome is a result.
+# Impure. Test one database, one test at a time: the scratch database name and work folder are fixed, so two
+# runs would destroy each other's and report a restore failure that is not one. A second run waits, then stands
+# down with Result 'busy', which is neither recorded nor alerted.
 function Invoke-SebRestoreTest {
+  param($Connection, $Config, [string]$Database, [int]$LockWaitSeconds = 300)
+  $lock = Get-SebMutex -Name 'SqlExpressBackup-RestoreTest' -WaitSeconds $LockWaitSeconds -Shared
+  if ($null -eq $lock) {
+    Write-SebLog ('restore test of {0}: another restore test is already running - this one is standing down' -f $Database) 'WARN'
+    return [pscustomobject]@{ Database = $Database; Result = 'busy'; Message = 'another restore test is already running'; LastUtc = (Get-Date).ToUniversalTime().ToString('o'); DurationSeconds = 0; Steps = 0; RecoveredToUtc = '' }
+  }
+  try { return (Invoke-SebRestoreTestLocked -Connection $Connection -Config $Config -Database $Database) }
+  finally {
+    try { $lock.ReleaseMutex() } catch { }
+    $lock.Dispose()
+  }
+}
+
+# The test itself. Only Invoke-SebRestoreTest calls this. Never throws.
+function Invoke-SebRestoreTestLocked {
   param($Connection, $Config, [string]$Database)
   $started = (Get-Date).ToUniversalTime()
   $watch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -5570,9 +6038,12 @@ function Invoke-SebRestoreTest {
     }
 
     Write-SebLog ('restore test: {0} -> {1}' -f $Database, $name)
-    $cat = @(Get-SebPointCatalogue -Connection $Connection -Root ([string]$Config.SharePath) -HostName $env:COMPUTERNAME -InstanceLabel ([string]$Config.InstanceName) -Database $Database)
-    $plan = Get-SebLatestRestorePlan -Catalogue $cat
+    $established = Test-SebRefuseUnencrypted $Config
+    $excluded = 0
+    $cat = @(Get-SebPointCatalogue -Connection $Connection -Root ([string]$Config.SharePath) -HostName $env:COMPUTERNAME -InstanceLabel ([string]$Config.InstanceName) -Database $Database -Established $established -AllowUnencrypted $AllowUnencryptedSource -ExcludedCount ([ref]$excluded))
+    $plan = Resolve-SebRestoreTestPlan -Catalogue $cat -Excluded $excluded
     if ($plan.Error) { throw $plan.Error }
+    if ($plan.PSObject.Properties['Note']) { Write-SebLog ('restore test of {0}: {1}' -f $Database, $plan.Note) 'WARN' }
     $result.Steps = @($plan.Steps).Count
 
     # Invoked from inside Invoke-SebRestoreSteps; $workDir resolves to the same folder
@@ -5586,13 +6057,15 @@ function Invoke-SebRestoreTest {
         throw ('SEB_RESTORE_TEST_SPACE the restored copy needs about {0} MB and the staging drive has {1} MB free' -f [long]($need * 1.1 / 1MB), [long]($drive.AvailableFreeSpace / 1MB))
       }
     }
-    [void](Invoke-SebRestoreSteps -Connection $Connection -Steps $plan.Steps -RestoreAs $name -DataDir $workDir -LogDir $workDir -WorkDir $workDir -BeforeRestore $spaceCheck)
+    $slot = @{ Host = (Get-SebSafeName $env:COMPUTERNAME); Instance = (Get-SebSafeName ([string]$Config.InstanceName)); Db = (Get-SebSafeName $Database) }
+    [void](Invoke-SebRestoreSteps -Connection $Connection -Steps $plan.Steps -RestoreAs $name -DataDir $workDir -LogDir $workDir -WorkDir $workDir -BeforeRestore $spaceCheck -SharePath ([string]$Config.SharePath) -Established $established -AllowUnencryptedSource $AllowUnencryptedSource -ExpectedSlot $slot)
 
     Write-SebStage -Database $name -Stage 'checkdb'
     Invoke-SebSqlNonQuery -Connection $Connection -Sql ('DBCC CHECKDB ({0}) WITH NO_INFOMSGS, ALL_ERRORMSGS' -f (Get-SebQuotedName $name))
     $result.Result = 'ok'
     $result.RecoveredToUtc = ([datetime]$plan.RecoveredTo).ToUniversalTime().ToString('o')
     $result.Message = ('{0} step(s) restored to {1:yyyy-MM-dd HH:mm}; DBCC CHECKDB clean' -f $result.Steps, [datetime]$plan.RecoveredTo)
+    if ($plan.PSObject.Properties['Note']) { $result.Message += ('; NOTE: ' + $plan.Note) }
   }
   catch {
     $msg = [string]$_.Exception.Message
@@ -5626,6 +6099,7 @@ function Get-SebRestoreTestCandidates {
 # Record a result in state (next to the others) and hand it to alerting.
 function Save-SebRestoreTestResult {
   param($Config, $Result)
+  if ($Result.Result -eq 'busy') { return }   # nothing was tested: keep the last real result and its alert
   $state = Read-SebState
   $tests = [ordered]@{}
   if ($state.PSObject.Properties['RestoreTests'] -and $null -ne $state.RestoreTests) {
@@ -6077,7 +6551,7 @@ try {
     $root = [string]$config.SharePath
     $reason = ''
     $sets = @()
-    try { $sets = @(Get-SebRestoreCatalogue -Root $root) }
+    try { $sets = @(Get-SebRestoreCatalogue -Root $root -Established (Test-SebRefuseUnencrypted $config) -AllowUnencrypted ([bool]$AllowUnencryptedSource)) }
     catch { $reason = [string]$_.Exception.Message }
     if ($sets.Count -eq 0 -and $reason -eq '') {
       $resolved = Resolve-SebLocalShare -Root $root
@@ -6092,7 +6566,7 @@ try {
     $connection = New-SebSqlConnection -DataSource ([string]$config.DataSource) -WindowsAuth
     $prepared = $null
     try {
-      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreInspect
+      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreInspect -SharePath ([string]$config.SharePath) -Established (Test-SebRefuseUnencrypted $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
       $inspect = Get-SebRestoreInspect -Connection $connection -Path $prepared.Source
       # Report the file the operator picked, not the temp copy it was read through.
       $inspect['Path'] = $RestoreInspect
@@ -6105,7 +6579,7 @@ try {
     $connection = New-SebSqlConnection -DataSource ([string]$config.DataSource) -WindowsAuth
     $prepared = $null
     try {
-      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreVerify
+      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreVerify -SharePath ([string]$config.SharePath) -Established (Test-SebRefuseUnencrypted $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
       Write-SebStage -Database '' -Stage 'verifying backup media'
       Invoke-SebSqlNonQuery -Connection $connection -Sql ('RESTORE VERIFYONLY FROM DISK = {0} WITH CHECKSUM' -f (Get-SebSqlLiteral $prepared.Source))
       Write-Host (ConvertTo-Json @{ Ok = $true; Error = '' } -Compress)
@@ -6123,7 +6597,7 @@ try {
     # StagingPath, and a temp folder is not readable by that account by default).
     $prepared = $null
     try {
-      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreFrom
+      $prepared = Get-SebRestoreSource -Connection $connection -File $RestoreFrom -SharePath ([string]$config.SharePath) -Established (Test-SebRefuseUnencrypted $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
       $restoreSource = $prepared.Source
       $info = Get-SebRestoreInspect -Connection $connection -Path $restoreSource
       if (-not $info.Readable) {
@@ -6223,7 +6697,8 @@ try {
       Write-SebJob -Index 1 -Total 1 -Database $RestoreAs
       Invoke-SebRestoreToPoint -Connection $connection -Root $config.SharePath -HostName $env:COMPUTERNAME -InstanceLabel $chosen.InstanceName `
         -Database $Database -RestoreAs $RestoreAs -StopAt $StopAt -DataDir $dataDir -LogDir $logDir `
-        -Replace:([bool]$RestoreReplace) -CloseConnections:([bool]$RestoreCloseConnections)
+        -Replace:([bool]$RestoreReplace) -CloseConnections:([bool]$RestoreCloseConnections) `
+        -Established (Test-SebRefuseUnencrypted $config) -AllowUnencryptedSource ([bool]$AllowUnencryptedSource)
 
       Write-SebLog ('point-in-time restore finished: {0} -> {1} @ {2}' -f $Database, $RestoreAs, $StopAt)
       Write-Host (ConvertTo-Json @{ Ok = $true; Database = $RestoreAs; Check = 'not verified by the engine - run DBCC CHECKDB separately' } -Compress)
@@ -6320,7 +6795,7 @@ try {
     elseif (-not $secrets.ContainsKey('SecretAccessKey')) {
       $secrets['AccessKeyId'] = Read-Host 'Access key id (a key that can put objects and set retention - no delete)'
       $s = Read-Host -AsSecureString 'Secret access key'
-      $secrets['SecretAccessKey'] = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))
+      $secrets['SecretAccessKey'] = ConvertFrom-SebSecureToPlain -Secret $s
     }
     if ([string]$secrets['AccessKeyId'] -eq '' -or [string]$secrets['SecretAccessKey'] -eq '') { throw 'the access key id and secret access key are both needed' }
     # Prove it before switching it on: a small object, locked for a day, read back locked. A
@@ -6415,13 +6890,15 @@ try {
       Write-Host 'server can read these backups. Without either, nobody can. It is not stored anywhere.'
       $p1 = Read-Host -AsSecureString 'Passphrase'
       $p2 = Read-Host -AsSecureString 'Passphrase again'
-      $passphrase = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($p1))
-      $again = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($p2))
+      $passphrase = ConvertFrom-SebSecureToPlain -Secret $p1
+      $again = ConvertFrom-SebSecureToPlain -Secret $p2
       if ($passphrase -cne $again) { throw 'the two passphrases differ - nothing was changed' }
     }
     Test-SebPassphrase $passphrase -HostName $env:COMPUTERNAME -InstanceLabel ([string]$config.InstanceName)
     $dataKey = New-SebRandomBytes 32
     $recovery = New-SebRandomBytes 32
+    $recoveryText = Format-SebRecoveryKey $recovery
+    if (-not [string]::IsNullOrWhiteSpace($RecoveryKeyOutFile)) { Write-SebRecoveryKeyFile -RecoveryText $recoveryText -OutFile $RecoveryKeyOutFile }   # before anything is persisted: a failure leaves nothing behind
     $escrow = New-SebEscrow -DataKey $dataKey -Passphrase $passphrase -RecoveryKey $recovery -InstanceLabel ([string]$config.InstanceName)
     $keyId = [string]$escrow.KeyId
     $ring = @{}
@@ -6433,18 +6910,9 @@ try {
     Add-Member -InputObject $config -MemberType NoteProperty -Name 'EncryptBackups' -Value $true -Force
     Write-SebConfig -Config $config
     $onShare = Sync-SebEscrowToShare -Config $config
-    $recoveryText = Format-SebRecoveryKey $recovery
     Write-SebLog ('encryption set up: key {0}; new backups are encrypted{1}' -f $keyId, $(if ($existingId -ne '') { ' (rotated from ' + $existingId + ', kept for older backups)' } else { '' }))
-    Write-Host ''
-    Write-Host '== RECOVERY KEY - write it down or store it in a password manager NOW ===='
-    Write-Host ''
-    Write-Host ('   ' + $recoveryText)
-    Write-Host ''
-    Write-Host '   It is shown once and stored nowhere. With it, or the passphrase, a rebuilt server'
-    Write-Host '   can restore these backups (-ImportEncryptionKey). Without either, nobody can.'
-    Write-Host '========================================================================='
-    if (-not $onShare) { Write-Host '   (the key escrow will be copied to the share by the next backup pass)' }
-    Write-Host (ConvertTo-Json @{ Ok = $true; KeyId = $keyId; RecoveryKey = $recoveryText; EscrowOnShare = $onShare } -Compress)
+    Write-SebRecoveryKeyOutput -RecoveryText $recoveryText -KeyId $keyId -OnShare ([bool]$onShare) -OutFile $RecoveryKeyOutFile
+    Write-SebPublicSummary -Config $config -State (Read-SebState)   # refresh the unelevated 'established' marker now (covers -RotateKey)
     [System.Array]::Clear($dataKey, 0, $dataKey.Length); [System.Array]::Clear($recovery, 0, $recovery.Length)
   }
   elseif ($ImportEncryptionKey) {
@@ -6466,19 +6934,26 @@ try {
     }
     else {
       $s = Read-Host -AsSecureString 'Passphrase or recovery key'
-      $typed = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))
+      $typed = ConvertFrom-SebSecureToPlain -Secret $s
       # A recovery key has a shape a passphrase almost never has; anything else is a passphrase.
       if (($typed -replace '[\s-]', '') -match '^[0-9A-Fa-f]{64}$') { $recoveryText = $typed } else { $passphrase = $typed }
     }
+    # A rebuilt server may import its key before -Setup has made the folder the keyring goes in.
+    if (-not (Test-Path -LiteralPath $script:SebConfigDir)) {
+      [void](New-Item -ItemType Directory -Path $script:SebConfigDir -Force)
+      Protect-SebConfigDir $script:SebConfigDir
+    }
     $ring = @{}
     try { $ring = Read-SebKeyring } catch { }
-    $imported = @(); $failed = @()
+    $imported = @(); $failed = @(); $opened = @()
     foreach ($f in $files) {
-      $escrow = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
       try {
+        # Parsed inside the try: the share is writable by others, and one junk file must not abort the import.
+        $escrow = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
         $key = Open-SebEscrowEither -Escrow $escrow -Passphrase $passphrase -RecoveryKey $recoveryText
         $ring[[string]$escrow.KeyId] = $key
         $imported += [string]$escrow.KeyId
+        $opened += $escrow
         # Keep the escrow locally too, so this server re-publishes it like one it made - and locked down
         # like the one -SetupEncryption writes. It is the copy that is locked, never the one it came from.
         $localEscrow = Join-Path $script:SebConfigDir (Get-SebEscrowName ([string]$escrow.KeyId))
@@ -6491,14 +6966,14 @@ try {
     Write-SebKeyring -Keyring $ring
     $cfgNow = $null
     try { $cfgNow = Read-SebConfig } catch { }
-    if ($null -ne $cfgNow -and (-not $cfgNow.PSObject.Properties['ActiveKeyId'] -or [string]$cfgNow.ActiveKeyId -eq '')) {
-      # A rebuilt server: carry on with the newest imported key for new backups.
-      $newest = @($files | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $imported -contains [string]$_.KeyId } | Sort-Object CreatedUtc)[-1]
-      Add-Member -InputObject $cfgNow -MemberType NoteProperty -Name 'ActiveKeyId' -Value ([string]$newest.KeyId) -Force
-      Write-SebConfig -Config $cfgNow
-    }
+    # A rebuilt server: carry on with the newest imported key.
+    if ($null -ne $cfgNow -and (Set-SebActiveKeyIfNone -Config $cfgNow -Escrows $opened)) { Write-SebConfig -Config $cfgNow }
+    $cfgFinal = $null
+    try { $cfgFinal = Read-SebConfig } catch { }
+    if ($null -ne $cfgFinal) { Write-SebPublicSummary -Config $cfgFinal -State (Read-SebState) }
     Write-SebLog ('imported encryption key(s): {0}' -f ($imported -join ', '))
     foreach ($x in $failed) { Write-SebLog ('not imported - {0}' -f $x) 'WARN' }
+    Write-SebImportedKeyGateWarning -Config $cfgFinal
     Write-Host (ConvertTo-Json @{ Ok = $true; Imported = @($imported); NotImported = @($failed) } -Compress)
   }
   elseif ($TestRestore) {
@@ -6537,7 +7012,7 @@ try {
             Ok = ($testResult.Result -eq 'ok'); Database = $testResult.Database; Result = $testResult.Result; Message = $testResult.Message
             Steps = $testResult.Steps; RecoveredToUtc = $testResult.RecoveredToUtc; DurationSeconds = $testResult.DurationSeconds
           } -Compress)
-        if ($testResult.Result -eq 'skipped') { $exitCode = 1 } elseif ($testResult.Result -ne 'ok') { $exitCode = 2 }
+        if ($testResult.Result -eq 'skipped' -or $testResult.Result -eq 'busy') { $exitCode = 1 } elseif ($testResult.Result -ne 'ok') { $exitCode = 2 }
       }
       finally {
         if ($null -ne $connection) { $connection.Dispose() }
@@ -6564,7 +7039,7 @@ try {
     if ($AlertPromptSecrets) {
       foreach ($k in @('SmtpPassword', 'WebhookUrl', 'HeartbeatUrl')) {
         $secure = Read-Host -AsSecureString ('{0} (blank = keep, a single - = remove)' -f $k)
-        $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+        $plain = ConvertFrom-SebSecureToPlain -Secret $secure
         if ($plain -eq '-') { $incoming[$k] = '' } elseif ($plain -ne '') { $incoming[$k] = $plain }
       }
     }

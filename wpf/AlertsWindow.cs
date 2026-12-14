@@ -225,6 +225,23 @@ class AlertsWindow
         finally { Array.Clear(plain, 0, plain.Length); }
     }
 
+    // The recovery-key out-file the engine writes for -RecoveryKeyOutFile:
+    // base64( DPAPI-CurrentUser( UTF8 {"RecoveryKey":"..."} ), no entropy ). Returns "" when
+    // the file is missing or cannot be read; the caller deletes the file either way.
+    public static string ReadRecoveryKeyFile(string path)
+    {
+        if (path == null || !File.Exists(path)) { return ""; }
+        byte[] plain = null;
+        try
+        {
+            byte[] sealedBytes = Convert.FromBase64String(File.ReadAllText(path).Trim());
+            plain = System.Security.Cryptography.ProtectedData.Unprotect(sealedBytes, null, System.Security.Cryptography.DataProtectionScope.CurrentUser);
+            return Engine.JsonField(System.Text.Encoding.UTF8.GetString(plain), "RecoveryKey");
+        }
+        catch { return ""; }
+        finally { if (plain != null) { Array.Clear(plain, 0, plain.Length); } }
+    }
+
     public static void DeleteQuietly(string path)
     {
         if (path == null) { return; }
