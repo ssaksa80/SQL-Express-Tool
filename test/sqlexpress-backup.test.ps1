@@ -3338,6 +3338,112 @@ finally {
   Remove-Item -LiteralPath $plRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# ---- I1: the slot check must not switch itself off for a share path that is merely spelled oddly ----
+$i1 = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-i1-' + [Guid]::NewGuid().ToString('N'))
+$i1Share = Join-Path $i1 'A Long Share Folder Name'
+$i1Key = New-SebRandomBytes 32
+$i1Ring = @{ (Get-SebKeyId $i1Key) = $i1Key }
+$i1Keyring = ${function:Read-SebKeyring}
+$i1Cat = ${function:Get-SebPointCatalogue}
+$i1Plan = ${function:Get-SebRestorePlan}
+$i1TestPlan = ${function:Resolve-SebRestoreTestPlan}
+$i1Table = ${function:Invoke-SebSqlTable}
+$i1Non = ${function:Invoke-SebSqlNonQuery}
+try {
+  # A backup taken from database OTHERDB, copied into APPDB's folder - what a share writer can do.
+  $i1Dir = Get-SebBackupPath -Root $i1Share -HostName $env:COMPUTERNAME -InstanceLabel 'I' -Database 'APPDB' -Kind 'hourly'
+  [void](New-Item -ItemType Directory -Path $i1Dir -Force)
+  $i1Plain = Join-Path $i1 'plain.bin'; Set-Content -LiteralPath $i1Plain -Value 'data' -Encoding ASCII
+  $i1Name = 'APPDB_20261029-120000.bak'
+  $i1Line = Get-SebEncContextLine @{ Host = (Get-SebSafeName $env:COMPUTERNAME); Instance = 'I'; Db = 'OTHERDB'; PlainName = $i1Name; SidecarHash = '-' }
+  $i1File = Join-Path $i1Dir ($i1Name + '.enc')
+  Protect-SebFile -Source $i1Plain -Destination $i1File -Key $i1Key -Context ([Text.Encoding]::UTF8.GetBytes($i1Line))
+
+  function Get-I1Refusal([string]$SharePath, [string]$File = $i1File) {
+    try {
+      $exp = Get-SebEncRestoreExpected -File $File -SharePath $SharePath
+      Unprotect-SebFile -Source $File -Destination '' -Keyring $i1Ring -Expected $exp -VerifyOnly
+    }
+    catch { return [string]$_.Exception.Message }
+    return 'ADMITTED'
+  }
+
+  $leafDir = Split-Path -Leaf $i1Share
+  $forms = [ordered]@{
+    'canonical'             = $i1Share
+    'a \.\ segment'         = "$i1\.\$leafDir"
+    'a x\.. segment'        = "$i1\x\..\$leafDir"
+    'a doubled separator'   = "$i1\\$leafDir"
+    'a trailing dot'        = "$i1Share."
+    'a trailing space'      = "$i1Share "
+    'forward slashes'       = $i1Share.Replace('\', '/')
+    'the \\?\ prefix'       = "\\?\$i1Share"
+  }
+  $fso = New-Object -ComObject Scripting.FileSystemObject
+  $i1Short = [string]$fso.GetFolder($i1Share).ShortPath
+  if ($i1Short -ne $i1Share) { $forms['an 8.3 short name'] = $i1Short }
+  else { Write-Host '  NOTE: this volume has no 8.3 names - the short-name form was not tested' }
+  foreach ($k in @($forms.Keys)) {
+    $m = Get-I1Refusal $forms[$k]
+    Assert ($m -like '*moved or substituted*') "share path with $k still checks the slot ($m)"
+  }
+  Push-Location -LiteralPath $i1
+  try {
+    foreach ($rel in @(".\$leafDir", $leafDir, ".\x\..\$leafDir")) {
+      $m = Get-I1Refusal $rel
+      Assert ($m -like '*moved or substituted*') "a relative share path '$rel' still checks the slot ($m)"
+    }
+  }
+  finally { Pop-Location }
+  # ... and the same for an oddly spelled file under a canonical share.
+  foreach ($odd in @("$i1Share\.\$($i1File.Substring($i1Share.Length + 1))", "$i1Share.\$($i1File.Substring($i1Share.Length + 1))", "\\?\$i1File")) {
+    $m = Get-I1Refusal $i1Share $odd
+    Assert ($m -like '*moved or substituted*') "an oddly spelled file path is checked too ($odd -> $m)"
+  }
+
+  # -RestoreToPoint and -TestRestore know which slot was asked for: they pass it, and never trust the path.
+  ${function:Read-SebKeyring} = { return $i1Ring }
+  $i1Steps = @([pscustomobject]@{ Kind = 'full'; File = $i1File; Recovery = $true; StopAt = $null })
+  $i1Elsewhere = Join-Path $i1 'elsewhere'   # a share path that says nothing about the file
+  $i1Slot = @{ Host = (Get-SebSafeName $env:COMPUTERNAME); Instance = 'I'; Db = 'APPDB' }
+  $m = ''; try { Invoke-SebRestoreSteps -Connection $null -Steps $i1Steps -RestoreAs 'Scratch' -DataDir $i1 -LogDir $i1 -WorkDir $i1 -SharePath $i1Elsewhere -ExpectedSlot $i1Slot } catch { $m = $_.Exception.Message }
+  Assert ($m -like '*moved or substituted*') "the step runner checks a chain against the slot it is given ($m)"
+
+  ${function:Get-SebPointCatalogue} = { param($Connection, $Root, $HostName, $InstanceLabel, $Database, $Established, $AllowUnencrypted, $ExcludedCount) return @() }
+  ${function:Get-SebRestorePlan} = { param($Catalogue, $StopAt) return [pscustomobject]@{ Error = $null; Steps = $i1Steps } }
+  $m = ''; try { Invoke-SebRestoreToPoint -Connection $null -Root $i1Elsewhere -HostName $env:COMPUTERNAME -InstanceLabel 'I' -Database 'APPDB' -RestoreAs 'Scratch' -StopAt (Get-Date) -DataDir $i1 -LogDir $i1 -WorkDir $i1 } catch { $m = $_.Exception.Message }
+  Assert ($m -like '*moved or substituted*') "point-in-time restore verifies against the database that was asked for ($m)"
+
+  ${function:Resolve-SebRestoreTestPlan} = { param($Catalogue, $Excluded) return [pscustomobject]@{ Error = $null; Steps = $i1Steps; RecoveredTo = (Get-Date) } }
+  ${function:Invoke-SebSqlTable} = { param($Connection, $Sql) return @() }
+  ${function:Invoke-SebSqlNonQuery} = { param($Connection, $Sql) }
+  $i1Cfg = [pscustomobject]@{ StagingPath = (Join-Path $i1 'stage'); SharePath = $i1Elsewhere; InstanceName = 'I'; SqlServiceAccount = ''; EncryptBackups = $true }
+  $rt = Invoke-SebRestoreTest -Connection $null -Config $i1Cfg -Database 'APPDB'
+  Assert ($rt.Result -eq 'failed' -and $rt.Message -like '*moved or substituted*') "the restore test verifies against the database under test ($($rt.Result): $($rt.Message))"
+
+  # The -FetchOffsite layout, given as a relative -SharePath: a backup that is where it belongs passes.
+  $i1Good = Join-Path $i1Dir 'APPDB_20261029-130000.bak.enc'
+  $goodLine = Get-SebEncContextLine @{ Host = (Get-SebSafeName $env:COMPUTERNAME); Instance = 'I'; Db = 'APPDB'; PlainName = 'APPDB_20261029-130000.bak'; SidecarHash = '-' }
+  Protect-SebFile -Source $i1Plain -Destination $i1Good -Key $i1Key -Context ([Text.Encoding]::UTF8.GetBytes($goodLine))
+  Push-Location -LiteralPath $i1
+  try {
+    $m = Get-I1Refusal ".\$leafDir" $i1Good
+    Assert ($m -eq 'ADMITTED') "a re-rooted copy restores through a relative -SharePath ($m)"
+  }
+  finally { Pop-Location }
+  Unprotect-SebFile -Source $i1Good -Destination (Join-Path $i1 'good.out') -Keyring $i1Ring -Expected $i1Slot
+  Assert (Test-Path -LiteralPath (Join-Path $i1 'good.out')) 'and through an explicit slot'
+}
+finally {
+  ${function:Read-SebKeyring} = $i1Keyring
+  ${function:Get-SebPointCatalogue} = $i1Cat
+  ${function:Get-SebRestorePlan} = $i1Plan
+  ${function:Resolve-SebRestoreTestPlan} = $i1TestPlan
+  ${function:Invoke-SebSqlTable} = $i1Table
+  ${function:Invoke-SebSqlNonQuery} = $i1Non
+  Remove-Item -LiteralPath $i1 -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # ---- after everything: a real log line still lands in the suite's folder, not the install's --------
 # A marker unique to this run, so lines another process writes to the real log cannot confuse it.
 $sentinel = 'seb-suite-sentinel-' + [Guid]::NewGuid().ToString('N')

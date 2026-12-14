@@ -888,25 +888,44 @@ function Protect-SebFile {
   }
 }
 
-# The effective share roots: the share as given, plus its local folder when it is a UNC to this host.
-function Get-SebShareRoots {
-  param([string]$SharePath)
-  if ([string]::IsNullOrWhiteSpace($SharePath)) { return @() }
+# One spelling of a path, for COMPARING two paths only (never for opening a file). Relative paths resolve
+# against the PowerShell location; '.', '..', doubled separators, trailing dots and spaces, the \\?\ prefix and
+# 8.3 short names (for a path that exists) all fold into the plain form.
+function ConvertTo-SebCanonicalPath {
+  param([string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
   $bs = [string][char]92
-  $roots = @($SharePath.Replace('/', $bs).TrimEnd([char]92))
-  $local = [string](Resolve-SebLocalShare -Root $roots[0])   # a UNC to this host may be listed by its folder
-  if ($local -ne '' -and $local -ne $roots[0]) { $roots += $local.TrimEnd([char]92) }
-  return @($roots | Where-Object { $_ -ne '' })
+  $p = $Path.Replace('/', $bs)
+  if ($p.StartsWith($bs + $bs + '?' + $bs)) {
+    $p = $p.Substring(4)
+    if ($p.StartsWith('UNC' + $bs, [System.StringComparison]::OrdinalIgnoreCase)) { $p = $bs + $bs + $p.Substring(4) }
+  }
+  # Windows ignores trailing dots and spaces on a path segment ('.' and '..' are not such segments).
+  $p = (@($p.Split([char]92) | ForEach-Object { if ($_ -eq '.' -or $_ -eq '..') { $_ } else { $_.TrimEnd([char[]]@('.', ' ')) } })) -join $bs
+  try { $p = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p)) } catch { }
+  return $p.TrimEnd([char]92)
+}
+
+# The canonical form(s) of a path: as written, plus the folder behind it when it is a UNC to this host.
+# Both are kept because the share may be named one way and a file listed the other.
+function Get-SebPathForms {
+  param([string]$Path)
+  $plain = ConvertTo-SebCanonicalPath $Path
+  if ($plain -eq '') { return @() }
+  $forms = @($plain)
+  $local = ConvertTo-SebCanonicalPath ([string](Resolve-SebLocalShare -Root $plain))
+  if ($local -ne '' -and $local -ne $plain) { $forms += $local }
+  return $forms
 }
 
 # True when the path lies under the effective share root (whether or not it is in a valid slot).
 function Test-SebPathUnderShare {
   param([string]$Path, [string]$SharePath)
-  if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
   $bs = [string][char]92
-  $p = $Path.Replace('/', $bs)
-  foreach ($root in @(Get-SebShareRoots -SharePath $SharePath)) {
-    if ($p.StartsWith($root + $bs, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+  foreach ($p in @(Get-SebPathForms $Path)) {
+    foreach ($root in @(Get-SebPathForms $SharePath)) {
+      if ($p.StartsWith($root + $bs, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
   }
   return $false
 }
@@ -914,21 +933,20 @@ function Test-SebPathUnderShare {
 # The slot a backup file sits in, read from its PATH: only a file at exactly
 # <SharePath>\<host>\<instance>\<database>\<hourly|daily|diff|log>\<file> has one. Anchored under the
 # given share and a valid KIND folder - never a walk up from the file, which a deep or spoofed path could
-# steer. Anything else (a lone file, another layout, a dot-dot path) has no slot and returns $null.
+# steer. Anything else (a lone file, another layout) has no slot and returns $null. Both sides are compared
+# in canonical form, so an oddly spelled share path cannot switch the check off.
 function Resolve-SebExpectedFromPath {
   param([string]$Path, [string]$SharePath)
   if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($SharePath)) { return $null }
   $bs = [string][char]92
-  $p = $Path.Replace('/', $bs)
-  foreach ($root in @(Get-SebShareRoots -SharePath $SharePath)) {
-    if (-not $p.StartsWith($root + $bs, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
-    $segs = @($p.Substring($root.Length + 1).Split([char]92))
-    if ($segs.Count -ne 5) { continue }
-    $bad = $false
-    foreach ($s in $segs) { if ($s -eq '' -or $s -eq '.' -or $s -eq '..') { $bad = $true } }
-    if ($bad) { continue }
-    if (@('hourly', 'daily', 'diff', 'log') -notcontains $segs[3].ToLowerInvariant()) { continue }
-    return @{ Host = $segs[0]; Instance = $segs[1]; Db = $segs[2] }
+  foreach ($p in @(Get-SebPathForms $Path)) {
+    foreach ($root in @(Get-SebPathForms $SharePath)) {
+      if (-not $p.StartsWith($root + $bs, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+      $segs = @($p.Substring($root.Length + 1).Split([char]92))
+      if ($segs.Count -ne 5) { continue }
+      if (@('hourly', 'daily', 'diff', 'log') -notcontains $segs[3].ToLowerInvariant()) { continue }
+      return @{ Host = $segs[0]; Instance = $segs[1]; Db = $segs[2] }
+    }
   }
   return $null
 }
@@ -3369,7 +3387,7 @@ function Get-SebEncRestoreExpected {
 # The expanded file lands in StagingDir so it is readable by the SQL service account (the same
 # account RESTORE runs as) and is cleaned up by the caller after the restore.
 function Resolve-SebRestoreSource {
-  param([string]$File, [string]$StagingDir, [hashtable]$Keyring, [string]$SharePath = '', [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false)
+  param([string]$File, [string]$StagingDir, [hashtable]$Keyring, [string]$SharePath = '', [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false, [hashtable]$ExpectedSlot = $null)
   # While encryption is on a plain or .zip source has no authentication at all: it could be
   # a substituted file. Refuse it unless the operator says so (-AllowUnencryptedSource).
   if ($Established -and -not $AllowUnencryptedSource -and $File -notlike '*.enc') {
@@ -3388,8 +3406,10 @@ function Resolve-SebRestoreSource {
       catch { throw ('{0} is encrypted, and the keys are readable only by administrators - run this from an elevated console' -f (Split-Path -Leaf $File)) }
     }
     $decrypted = Join-Path $StagingDir ([System.IO.Path]::GetFileNameWithoutExtension($current))   # strips .enc
-    # The slot comes from where the file sits under the share; a file outside the share layout has none.
-    $expected = Get-SebEncRestoreExpected -File $current -SharePath $SharePath
+    # A caller that knows which database it asked for says so ($ExpectedSlot). Otherwise the slot comes from
+    # where the file sits under the share; a file outside the share layout has none.
+    $expected = $ExpectedSlot
+    if ($null -eq $expected) { $expected = Get-SebEncRestoreExpected -File $current -SharePath $SharePath }
     Unprotect-SebFile -Source $current -Destination $decrypted -Keyring $Keyring -Expected $expected
     $current = $decrypted
   }
@@ -5673,11 +5693,14 @@ function Invoke-SebRestoreToPoint {
         [string]$DataDir, [string]$LogDir, [string]$WorkDir = '',
         [bool]$Replace = $false, [bool]$CloseConnections = $false,
         [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false)
+  # The slot that was asked for, in the share's own folder names: every file of the chain must be bound to it,
+  # whatever its path says.
+  $slot = @{ Host = (Get-SebSafeName $HostName); Instance = (Get-SebSafeName $InstanceLabel); Db = (Get-SebSafeName $Database) }
   $cat = @(Get-SebPointCatalogue -Connection $Connection -Root $Root -HostName $HostName -InstanceLabel $InstanceLabel -Database $Database -Established $Established -AllowUnencrypted $AllowUnencryptedSource)
   $plan = Get-SebRestorePlan -Catalogue $cat -StopAt $StopAt
   if ($plan.Error) { throw ('cannot restore to that point in time: ' + $plan.Error) }
   [void](Invoke-SebRestoreSteps -Connection $Connection -Steps $plan.Steps -RestoreAs $RestoreAs -DataDir $DataDir -LogDir $LogDir `
-    -WorkDir $WorkDir -Replace $Replace -CloseConnections $CloseConnections -SharePath $Root -Established $Established -AllowUnencryptedSource $AllowUnencryptedSource)
+    -WorkDir $WorkDir -Replace $Replace -CloseConnections $CloseConnections -SharePath $Root -Established $Established -AllowUnencryptedSource $AllowUnencryptedSource -ExpectedSlot $slot)
 }
 
 # Impure. Run an ordered restore plan (Get-SebRestorePlan or Get-SebLatestRestorePlan) into
@@ -5685,7 +5708,7 @@ function Invoke-SebRestoreToPoint {
 # Returns the full step's file list (sizes included) for callers that need it afterwards.
 function Invoke-SebRestoreSteps {
   param($Connection, [object[]]$Steps, [string]$RestoreAs, [string]$DataDir, [string]$LogDir,
-        [string]$WorkDir = '', [bool]$Replace = $false, [bool]$CloseConnections = $false, [scriptblock]$BeforeRestore, [string]$SharePath = '', [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false)
+        [string]$WorkDir = '', [bool]$Replace = $false, [bool]$CloseConnections = $false, [scriptblock]$BeforeRestore, [string]$SharePath = '', [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false, [hashtable]$ExpectedSlot = $null)
   $decompRoot = $WorkDir
   if ([string]::IsNullOrWhiteSpace($decompRoot)) { $decompRoot = $env:TEMP }
   $decompDir = Join-Path $decompRoot ('seb-restore-' + [Guid]::NewGuid().ToString('N'))
@@ -5708,7 +5731,8 @@ function Invoke-SebRestoreSteps {
         try { $preRing = Read-SebKeyring }
         catch { throw ('{0} is encrypted, and the keys are readable only by administrators - run this from an elevated console' -f (Split-Path -Leaf $preFile)) }
       }
-      $preExpected = Get-SebEncRestoreExpected -File $preFile -SharePath $SharePath
+      $preExpected = $ExpectedSlot
+      if ($null -eq $preExpected) { $preExpected = Get-SebEncRestoreExpected -File $preFile -SharePath $SharePath }
       Unprotect-SebFile -Source $preFile -Destination '' -Keyring $preRing -Expected $preExpected -VerifyOnly
     }
 
@@ -5729,7 +5753,7 @@ function Invoke-SebRestoreSteps {
     }
 
     $fullStep = $plan.Steps | Where-Object { $_.Kind -eq 'full' } | Select-Object -First 1
-    $fullFile = Resolve-SebRestoreSource -File $fullStep.File -StagingDir $decompDir -SharePath $SharePath -Established $Established -AllowUnencryptedSource $AllowUnencryptedSource
+    $fullFile = Resolve-SebRestoreSource -File $fullStep.File -StagingDir $decompDir -SharePath $SharePath -Established $Established -AllowUnencryptedSource $AllowUnencryptedSource -ExpectedSlot $ExpectedSlot
     $fullInfo = Get-SebRestoreInspect -Connection $Connection -Path $fullFile
     if (-not $fullInfo.Readable -or @($fullInfo.Files).Count -eq 0) {
       throw ('cannot read the file list for {0}: {1}' -f $fullStep.File, $fullInfo.ReadReason)
@@ -5757,7 +5781,7 @@ function Invoke-SebRestoreSteps {
       $moves = @()
       if ($step.Kind -eq 'full') { $moves = @(Get-SebRestoreMoveClauses -Files $fullInfo.Files -TargetName $RestoreAs -DataDir $DataDir -LogDir $LogDir) }
       $stepSource = $step.File
-      if ($step.Kind -eq 'full') { $stepSource = $fullFile } else { $stepSource = Resolve-SebRestoreSource -File $step.File -StagingDir $decompDir -SharePath $SharePath -Established $Established -AllowUnencryptedSource $AllowUnencryptedSource }
+      if ($step.Kind -eq 'full') { $stepSource = $fullFile } else { $stepSource = Resolve-SebRestoreSource -File $step.File -StagingDir $decompDir -SharePath $SharePath -Established $Established -AllowUnencryptedSource $AllowUnencryptedSource -ExpectedSlot $ExpectedSlot }
       $sql = Get-SebRestoreStepSql -Step $step -RestoreAs $RestoreAs -Replace $Replace -MoveClauses $moves -SourceFile $stepSource
       Invoke-SebSqlNonQuery -Connection $Connection -Sql $sql
     }
@@ -5930,7 +5954,8 @@ function Invoke-SebRestoreTest {
         throw ('SEB_RESTORE_TEST_SPACE the restored copy needs about {0} MB and the staging drive has {1} MB free' -f [long]($need * 1.1 / 1MB), [long]($drive.AvailableFreeSpace / 1MB))
       }
     }
-    [void](Invoke-SebRestoreSteps -Connection $Connection -Steps $plan.Steps -RestoreAs $name -DataDir $workDir -LogDir $workDir -WorkDir $workDir -BeforeRestore $spaceCheck -SharePath ([string]$Config.SharePath) -Established $established -AllowUnencryptedSource $AllowUnencryptedSource)
+    $slot = @{ Host = (Get-SebSafeName $env:COMPUTERNAME); Instance = (Get-SebSafeName ([string]$Config.InstanceName)); Db = (Get-SebSafeName $Database) }
+    [void](Invoke-SebRestoreSteps -Connection $Connection -Steps $plan.Steps -RestoreAs $name -DataDir $workDir -LogDir $workDir -WorkDir $workDir -BeforeRestore $spaceCheck -SharePath ([string]$Config.SharePath) -Established $established -AllowUnencryptedSource $AllowUnencryptedSource -ExpectedSlot $slot)
 
     Write-SebStage -Database $name -Stage 'checkdb'
     Invoke-SebSqlNonQuery -Connection $Connection -Sql ('DBCC CHECKDB ({0}) WITH NO_INFOMSGS, ALL_ERRORMSGS' -f (Get-SebQuotedName $name))
