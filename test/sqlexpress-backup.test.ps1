@@ -3308,15 +3308,25 @@ try {
       { Resolve-SebRestoreSource -File $plBare -StagingDir (Join-Path $plRoot 'st') -Established $true },
       { Get-SebRestoreSource -Connection $null -File $plBare -Established $true })) {
     $msg = ''; try { [void](& $resolver) } catch { $msg = $_.Exception.Message }
-    Assert ($msg -like '*encryption is on for this instance*' -and $msg -notlike '*established*') "the plaintext refusal says encryption is on ($msg)"
+    Assert ($msg -like '*encryption is on (or a key was imported) for this instance*' -and $msg -notlike '*established*') "the plaintext refusal names both reasons the gate can be on ($msg)"
   }
   $msg = ''; try { Invoke-SebRestoreSteps -Connection $null -Steps @([pscustomobject]@{ Kind = 'full'; File = $plBare }) -RestoreAs 'Scratch' -DataDir $plRoot -LogDir $plRoot -WorkDir $plRoot -Established $true } catch { $msg = $_.Exception.Message }
-  Assert ($msg -like '*encryption is on for this instance*' -and $msg -notlike '*established*') "the chain pre-check refusal says the same ($msg)"
+  Assert ($msg -like '*encryption is on (or a key was imported) for this instance*' -and $msg -notlike '*established*') "the chain pre-check refusal says the same ($msg)"
 
   $script:polishLog = @()
   [void](Get-SebRestoreCatalogue -Root $plRoot -Established $true -AllowUnencrypted $false)
   $excl = @($script:polishLog | Where-Object { $_ -like 'WARN|excluding*' })
-  Assert ($excl.Count -eq 1 -and $excl[0] -like '*encryption is on*' -and $excl[0] -notlike '*established*') "the restore-list exclusion warning says encryption is on ($($excl -join ';'))"
+  Assert ($excl.Count -eq 1 -and $excl[0] -like '*encryption is on (or a key was imported)*' -and $excl[0] -notlike '*established*') "the restore-list exclusion warning names both reasons ($($excl -join ';'))"
+
+  $script:polishLog = @()
+  $plShare = Join-Path $plRoot 'share'
+  $plDir = Get-SebBackupPath -Root $plShare -HostName 'H' -InstanceLabel 'I' -Database 'APPDB' -Kind 'hourly'
+  [void](New-Item -ItemType Directory -Path $plDir -Force); Copy-Item -LiteralPath $plBare -Destination $plDir
+  [void](Get-SebPointCatalogue -Connection $null -Root $plShare -HostName 'H' -InstanceLabel 'I' -Database 'APPDB' -Established $true -AllowUnencrypted $false)
+  $excl = @($script:polishLog | Where-Object { $_ -like 'WARN|excluding*' })
+  Assert ($excl.Count -eq 1 -and $excl[0] -like '*encryption is on (or a key was imported)*') "so does the point-in-time exclusion warning ($($excl -join ';'))"
+  $plWhy = (Resolve-SebRestoreTestPlan -Catalogue @() -Excluded 2).Error
+  Assert ($plWhy -like '*2 plaintext backup set(s) were excluded because encryption is on (or a key was imported)*') "and the restore test's reason ($plWhy)"
 
   $plKey = New-SebRandomBytes 32
   $plRing = @{ (Get-SebKeyId $plKey) = $plKey }

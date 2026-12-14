@@ -201,7 +201,8 @@ administrators. The design is in
 [docs/superpowers/specs/2026-09-25-backup-encryption-design.md](docs/superpowers/specs/2026-09-25-backup-encryption-design.md).
 
 **Behaviour change: plaintext restore sources are refused while encryption is on.**
-While encryption is switched on for an instance, a plain `.bak`
+While encryption is switched on for an instance (or a key was imported on a rebuilt server and
+encryption has not been switched on or off since), a plain `.bak`
 or `.bak.zip` in the restore window is treated as a possible downgrade or substitution: it
 is left out of the restore list and the restore plan (with a WARN naming each file), and
 `-RestoreInspect`, `-RestoreVerify` and `-RestoreRun` refuse it. Pass

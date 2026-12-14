@@ -3433,7 +3433,7 @@ function Resolve-SebRestoreSource {
   # While encryption is on a plain or .zip source has no authentication at all: it could be
   # a substituted file. Refuse it unless the operator says so (-AllowUnencryptedSource).
   if ($Established -and -not $AllowUnencryptedSource -and $File -notlike '*.enc') {
-    throw ('{0} is not encrypted, and encryption is on for this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $File))
+    throw ('{0} is not encrypted, and encryption is on (or a key was imported) for this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $File))
   }
   if ($File -notlike '*.zip' -and $File -notlike '*.enc') { return $File }
   if (-not (Test-Path -LiteralPath $StagingDir)) { [void](New-Item -ItemType Directory -Path $StagingDir -Force) }
@@ -3473,7 +3473,7 @@ function Resolve-SebRestoreSource {
 function Get-SebRestoreSource {
   param($Connection, [string]$File, [string]$SharePath = '', [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false)
   if ($Established -and -not $AllowUnencryptedSource -and $File -notlike '*.enc') {
-    throw ('{0} is not encrypted, and encryption is on for this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $File))
+    throw ('{0} is not encrypted, and encryption is on (or a key was imported) for this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $File))
   }
   $dir = Join-Path $env:TEMP ('seb-restore-' + [Guid]::NewGuid().ToString('N'))
   if ($File -like '*.zip' -or $File -like '*.enc') {
@@ -5392,7 +5392,7 @@ function Get-SebRestoreCatalogue {
   # <root>\<host>\<instance>\<database>\<kind>\<db>_<stamp>.bak (or .bak.zip, compressed)
   foreach ($f in @(Get-ChildItem -LiteralPath $Root -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.bak(\.zip)?(\.enc)?$' })) {
     if ($Established -and -not $AllowUnencrypted -and $f.Name -notlike '*.enc') {
-      Write-SebLog ('excluding {0} from the restore set: not encrypted, and encryption is on (use -AllowUnencryptedSource to include it)' -f $f.Name) 'WARN'
+      Write-SebLog ('excluding {0} from the restore set: not encrypted, and encryption is on (or a key was imported) - use -AllowUnencryptedSource to include it' -f $f.Name) 'WARN'
       continue
     }
     $kind = Split-Path -Leaf (Split-Path -Parent $f.FullName)
@@ -5625,7 +5625,7 @@ function Get-SebPointCatalogue {
       # Only the restore set is narrowed: a non-.enc file here is a downgrade/substitution risk once
       # encryption is on. (.enc v1 and v2 both stay - a mixed chain is legitimate.)
       if ($Established -and -not $AllowUnencrypted -and $fact.FullName -notlike '*.enc') {
-        Write-SebLog ('excluding {0} from the restore set: not encrypted, and encryption is on (use -AllowUnencryptedSource to include it)' -f (Split-Path -Leaf $fact.FullName)) 'WARN'
+        Write-SebLog ('excluding {0} from the restore set: not encrypted, and encryption is on (or a key was imported) - use -AllowUnencryptedSource to include it' -f (Split-Path -Leaf $fact.FullName)) 'WARN'
         if ($null -ne $ExcludedCount) { $ExcludedCount.Value = [int]$ExcludedCount.Value + 1 }
         continue
       }
@@ -5795,7 +5795,7 @@ function Invoke-SebRestoreSteps {
     foreach ($pre in @($plan.Steps)) {
       $preFile = [string]$pre.File
       if ($Established -and -not $AllowUnencryptedSource -and $preFile -notlike '*.enc') {
-        throw ('{0} is not encrypted, and encryption is on for this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $preFile))
+        throw ('{0} is not encrypted, and encryption is on (or a key was imported) for this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $preFile))
       }
       if ($preFile -notlike '*.enc') { continue }
       if ($null -eq $preRing) {
@@ -5915,7 +5915,7 @@ function Resolve-SebRestoreTestPlan {
   param([object[]]$Catalogue = @(), [int]$Excluded = 0)
   $plan = Get-SebLatestRestorePlan -Catalogue $Catalogue
   if ($Excluded -le 0) { return $plan }
-  $why = ('{0} plaintext backup set(s) were excluded because encryption is on' -f $Excluded)
+  $why = ('{0} plaintext backup set(s) were excluded because encryption is on (or a key was imported)' -f $Excluded)
   if ($plan.Error) {
     return [pscustomobject]@{ Error = ('{0}, and no usable encrypted chain is available yet ({1}) - take an encrypted full backup, or pass -AllowUnencryptedSource' -f $why, $plan.Error) }
   }
