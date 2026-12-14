@@ -3749,6 +3749,49 @@ $script:SebEventSource = 'seb-suite-no-source'
 }
 finally { $script:SebConfigDir = $f2Saved; Remove-Item -LiteralPath $f2 -Recurse -Force -ErrorAction SilentlyContinue }
 
+# ---- the shared lock must work under PowerShell 7 too --------------------------------------------
+# .NET Core has no Mutex constructor that takes a MutexSecurity, so under pwsh every -TestRestore reported
+# "already running". Each shell present takes the lock in a child process.
+$sh = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-sh-' + [Guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Path $sh -Force)
+try {
+  $shProbe = Join-Path $sh 'probe.ps1'
+  Set-Content -LiteralPath $shProbe -Encoding ASCII -Value @(
+    'param([string]$Name)',
+    '$ErrorActionPreference = ''Stop''',
+    ". `"$script`" -DotSourceOnly -ConfigDir `"$sh\cfg`"",
+    '$m = Get-SebMutex -Name $Name -Shared -WaitSeconds 0',
+    'if ($null -eq $m) { Write-Output ''got=False''; return }',
+    'if ($PSVersionTable.PSEdition -eq ''Core'') { $acl = [System.Threading.ThreadingAclExtensions]::GetAccessControl($m) } else { $acl = $m.GetAccessControl() }',
+    '$sids = @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value })',
+    'Write-Output (''got=True sids='' + ($sids -join '',''))',
+    '$m.ReleaseMutex(); $m.Dispose()')
+  $shells = @('powershell.exe')
+  if (Get-Command pwsh.exe -ErrorAction SilentlyContinue) { $shells += 'pwsh.exe' }
+  else { Write-Host '  NOTE: pwsh is not installed - the lock was not tested under PowerShell 7' }
+  foreach ($shell in $shells) {
+    $name = 'SqlExpressBackup-suite-' + [Guid]::NewGuid().ToString('N')
+    $o = (& $shell -NoProfile -ExecutionPolicy Bypass -File $shProbe -Name $name | Out-String).Trim()
+    Assert ($o -like 'got=True*' -and $o -like '*S-1-5-18*' -and $o -like '*S-1-5-32-544*') "$shell takes a free shared lock, open to SYSTEM and Administrators ($o)"
+    $new = $false
+    $held = New-Object System.Threading.Mutex($true, ('Global\' + $name), [ref]$new)
+    try {
+      $o = (& $shell -NoProfile -ExecutionPolicy Bypass -File $shProbe -Name $name | Out-String).Trim()
+      Assert ($o -eq 'got=False') "$shell sees a held lock as held ($o)"
+    }
+    finally { $held.ReleaseMutex(); $held.Dispose() }
+    $sec = New-Object System.Security.AccessControl.MutexSecurity
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), 'FullControl', 'Allow')))
+    $foreign = New-Object System.Threading.Mutex($false, ('Global\' + $name), [ref]$new, $sec)
+    try {
+      $o = (& $shell -NoProfile -ExecutionPolicy Bypass -File $shProbe -Name $name | Out-String).Trim()
+      Assert ($o -eq 'got=False') "$shell treats a lock it may not open as held ($o)"
+    }
+    finally { $foreign.Dispose() }
+  }
+}
+finally { Remove-Item -LiteralPath $sh -Recurse -Force -ErrorAction SilentlyContinue }
+
 # ---- after everything: a real log line still lands in the suite's folder, not the install's --------
 # A marker unique to this run, so lines another process writes to the real log cannot confuse it.
 $sentinel = 'seb-suite-sentinel-' + [Guid]::NewGuid().ToString('N')

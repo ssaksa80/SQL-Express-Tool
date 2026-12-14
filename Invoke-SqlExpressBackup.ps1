@@ -3769,7 +3769,9 @@ function Get-SebMutex {
     $mutex = $null
     try {
       $created = $false
-      if ($null -ne $security) { $mutex = New-Object System.Threading.Mutex($true, ($prefix + $Name), [ref]$created, $security) }
+      # .NET Core (PowerShell 7) has no constructor that takes the security; MutexAcl is its way to do the same.
+      if ($null -ne $security -and $PSVersionTable.PSEdition -eq 'Core') { $mutex = [System.Threading.MutexAcl]::Create($true, ($prefix + $Name), [ref]$created, $security) }
+      elseif ($null -ne $security) { $mutex = New-Object System.Threading.Mutex($true, ($prefix + $Name), [ref]$created, $security) }
       else { $mutex = New-Object System.Threading.Mutex($true, ($prefix + $Name), [ref]$created) }
       if (-not $created) {
         $held = $mutex.WaitOne([TimeSpan]::FromSeconds($WaitSeconds))
