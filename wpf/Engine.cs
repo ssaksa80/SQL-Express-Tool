@@ -42,6 +42,8 @@ class BackupStatus
     public List<RestoreTestResult> RestoreTests = new List<RestoreTestResult>();
     // Encryption: on for new backups, and the key they use (an id, never key material).
     public bool EncryptBackups = false;
+    // False when the summary carries no EncryptBackups at all - never set, which is not "off".
+    public bool EncryptBackupsSet = false;
     public string ActiveKeyId = "";
     // Immutable offsite copy: the settings, whether credentials are stored (yes/no only),
     // and the last sync's summary.
@@ -122,13 +124,23 @@ static class Engine
     // it needs no elevation and no SQL round-trip, which is what the console does too.
     public static BackupStatus ReadStatus()
     {
-        BackupStatus s = new BackupStatus();
         try
         {
             string p = PublicJsonPath();
-            if (!File.Exists(p)) { return s; }
+            if (File.Exists(p)) { return ParseStatus(File.ReadAllText(p)); }
+        }
+        catch { }
+        return new BackupStatus();
+    }
+
+    // The summary's text as a status. Separate from the file so the tests can drive it.
+    internal static BackupStatus ParseStatus(string json)
+    {
+        BackupStatus s = new BackupStatus();
+        try
+        {
             JavaScriptSerializer js = new JavaScriptSerializer();
-            Dictionary<string, object> d = js.Deserialize<Dictionary<string, object>>(File.ReadAllText(p));
+            Dictionary<string, object> d = js.Deserialize<Dictionary<string, object>>(json);
             if (d == null) { return s; }
             s.Found = true;
             s.Host = Str(d, "HostName");
@@ -158,6 +170,7 @@ static class Engine
             s.AlertHasWebhook = Bool(d, "AlertHasWebhook");
             s.AlertHasHeartbeat = Bool(d, "AlertHasHeartbeat");
             s.EncryptBackups = Bool(d, "EncryptBackups");
+            s.EncryptBackupsSet = d.ContainsKey("EncryptBackups") && d["EncryptBackups"] != null;
             s.ActiveKeyId = Str(d, "ActiveKeyId");
             s.OffsiteEnabled = Bool(d, "OffsiteEnabled");
             s.OffsiteHasCredentials = Bool(d, "OffsiteHasCredentials");

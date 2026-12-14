@@ -5227,15 +5227,16 @@ function Write-SebCheck {
 # Administrators because it holds sealed credentials; public.json carries the same
 # instance and share paths for exactly this kind of reader.
 # The two encryption fields from config.json or public.json (both carry them), defaulting to
-# off / none when absent so a never-encrypted instance reads cleanly.
+# off / none when absent so a never-encrypted instance reads cleanly. Set says whether EncryptBackups was
+# ever written: "never set" (a rebuilt server after -ImportEncryptionKey) is not "switched off".
 function Get-SebEncryptionMarker {
   param($Source)
-  $enc = $false; $id = ''
+  $enc = $false; $id = ''; $set = $false
   if ($null -ne $Source) {
-    if ($Source.PSObject.Properties['EncryptBackups'] -and $null -ne $Source.EncryptBackups) { $enc = [bool]$Source.EncryptBackups }
+    if ($Source.PSObject.Properties['EncryptBackups'] -and $null -ne $Source.EncryptBackups) { $enc = [bool]$Source.EncryptBackups; $set = $true }
     if ($Source.PSObject.Properties['ActiveKeyId'] -and $null -ne $Source.ActiveKeyId) { $id = [string]$Source.ActiveKeyId }
   }
-  return [pscustomobject]@{ Encrypt = $enc; KeyId = $id }
+  return [pscustomobject]@{ Encrypt = $enc; KeyId = $id; Set = $set }
 }
 
 # Encryption is "established" once it was switched on or a key was ever made. Restore (T8)
@@ -5247,20 +5248,32 @@ function Test-SebEncryptionEstablished {
   return ($m.Encrypt -or $m.KeyId -ne '')
 }
 
-# The refuse-unencrypted GATE: on only while encryption is CURRENTLY switched on (the toggle in the local
-# public.json/config, which a share-writer cannot change). Not "a key exists": -EncryptBackups Off keeps the
-# key, and an operator who deliberately went back to plaintext must be able to restore those new backups.
+# The refuse-unencrypted GATE, from the local public.json/config, which a share-writer cannot change. On while
+# encryption is switched on, and on a server that holds a key but has never had the setting written (rebuilt,
+# key imported). Not merely "a key exists": -EncryptBackups Off keeps the key, and an operator who deliberately
+# went back to plaintext must be able to restore those new backups.
 function Test-SebRefuseUnencrypted {
   param($Context)
   if ($null -eq $Context) { return $false }
-  return [bool](Get-SebEncryptionMarker $Context).Encrypt
+  $m = Get-SebEncryptionMarker $Context
+  if ($m.Encrypt) { return $true }
+  return (-not $m.Set -and $m.KeyId -ne '')
+}
+
+# The restore context carries EncryptBackups as $null when it was never written, so the gate can tell.
+function New-SebRestoreContextObject {
+  param($Source)
+  $m = Get-SebEncryptionMarker $Source
+  $enc = $null
+  if ($m.Set) { $enc = $m.Encrypt }
+  return [pscustomobject]@{ DataSource = [string]$Source.DataSource; SharePath = [string]$Source.SharePath; EncryptBackups = $enc; ActiveKeyId = $m.KeyId }
 }
 
 function Read-SebRestoreContext {
   $ctx = $null
   try {
     $cfg = Read-SebConfig
-    $ctx = [pscustomobject]@{ DataSource = [string]$cfg.DataSource; SharePath = [string]$cfg.SharePath; EncryptBackups = (Get-SebEncryptionMarker $cfg).Encrypt; ActiveKeyId = (Get-SebEncryptionMarker $cfg).KeyId }
+    $ctx = New-SebRestoreContextObject $cfg
   }
   catch {
     $p = Get-SebPublicPath
@@ -5268,7 +5281,7 @@ function Read-SebRestoreContext {
       throw 'no configuration found. Run -Setup first, or start the console as an administrator if the settings exist but cannot be read.'
     }
     $j = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
-    $ctx = [pscustomobject]@{ DataSource = [string]$j.DataSource; SharePath = [string]$j.SharePath; EncryptBackups = (Get-SebEncryptionMarker $j).Encrypt; ActiveKeyId = (Get-SebEncryptionMarker $j).KeyId }
+    $ctx = New-SebRestoreContextObject $j
   }
   # -SharePath on a restore mode reads backups from another folder with the share's layout -
   # the one -FetchOffsite fills from the immutable copy when the real share is gone.

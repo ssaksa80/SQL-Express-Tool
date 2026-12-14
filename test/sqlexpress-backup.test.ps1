@@ -3444,6 +3444,47 @@ finally {
   Remove-Item -LiteralPath $i1 -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# ---- I3: a rebuilt server that imported its key refuses plaintext until encryption is explicitly off ----
+# -ImportEncryptionKey writes ActiveKeyId and no EncryptBackups. "Never set" is not "switched off".
+$i3 = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-i3-' + [Guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Path $i3 -Force)
+$i3Saved = $script:SebConfigDir
+try {
+  $script:SebConfigDir = $i3
+  Assert (Test-SebRefuseUnencrypted ([pscustomobject]@{ ActiveKeyId = 'k1' })) 'a key and no EncryptBackups setting at all: the gate is ON'
+  Assert (-not (Test-SebRefuseUnencrypted ([pscustomobject]@{ ActiveKeyId = 'k1'; EncryptBackups = $false }))) 'explicitly off with a key: the gate is OFF'
+  Assert (-not (Test-SebRefuseUnencrypted ([pscustomobject]@{ ActiveKeyId = '' }))) 'no key and no setting: the gate is OFF'
+
+  $i3Base = @{ DataSource = 'fake-inst'; SharePath = 'C:\fake\share'; ActiveKeyId = 'abcd0000abcd0000' }
+  $i3Off = $i3Base.Clone(); $i3Off['EncryptBackups'] = $false
+  $i3Never = @{ DataSource = 'fake-inst'; SharePath = 'C:\fake\share' }
+  # unelevated: public.json is all there is
+  ($i3Base | ConvertTo-Json) | Set-Content -LiteralPath (Get-SebPublicPath) -Encoding ASCII
+  Assert (Test-SebRefuseUnencrypted (Read-SebRestoreContext)) 'unelevated, after a key import: public.json keeps "never set", and the gate is ON'
+  ($i3Off | ConvertTo-Json) | Set-Content -LiteralPath (Get-SebPublicPath) -Encoding ASCII
+  Assert (-not (Test-SebRefuseUnencrypted (Read-SebRestoreContext))) 'unelevated, explicitly off: the gate is OFF'
+  ($i3Never | ConvertTo-Json) | Set-Content -LiteralPath (Get-SebPublicPath) -Encoding ASCII
+  Assert (-not (Test-SebRefuseUnencrypted (Read-SebRestoreContext))) 'unelevated, never encrypted: the gate is OFF'
+  # elevated: config.json
+  ($i3Base | ConvertTo-Json) | Set-Content -LiteralPath (Get-SebConfigPath) -Encoding ASCII
+  $i3Ctx = Read-SebRestoreContext
+  Assert (Test-SebRefuseUnencrypted $i3Ctx) 'elevated, after a key import: the gate is ON'
+  $i3Bak = Join-Path $i3 'planted.bak'; Set-Content -LiteralPath $i3Bak -Value 'x'
+  $m = ''; try { [void](Get-SebRestoreSource -Connection $null -File $i3Bak -Established (Test-SebRefuseUnencrypted $i3Ctx)) } catch { $m = $_.Exception.Message }
+  Assert ($m -like '*is not encrypted*') "and a planted plaintext backup is refused ($m)"
+  ($i3Off | ConvertTo-Json) | Set-Content -LiteralPath (Get-SebConfigPath) -Encoding ASCII
+  Assert (-not (Test-SebRefuseUnencrypted (Read-SebRestoreContext))) 'elevated, explicitly off: the gate is OFF'
+
+  # Nothing on the way from a key import to public.json may invent EncryptBackups = false.
+  $i3Imported = [pscustomobject]@{ DataSource = 'fake-inst'; SharePath = 'C:\fake\share'; ActiveKeyId = 'abcd0000abcd0000' }
+  Write-SebPublicSummary -Config $i3Imported -State (Read-SebState)
+  $i3Pub = Get-Content -LiteralPath (Get-SebPublicPath) -Raw | ConvertFrom-Json
+  Assert (-not $i3Pub.PSObject.Properties['EncryptBackups'] -and $i3Pub.ActiveKeyId -eq 'abcd0000abcd0000') 'the public summary leaves an unset EncryptBackups unset'
+  $i3Merged = Merge-SebPreservedConfig -New ([pscustomobject]@{ SharePath = '\\new'; CreatedUtc = 'now' }) -Previous $i3Imported
+  Assert (-not $i3Merged.PSObject.Properties['EncryptBackups']) 'and so does a -Setup reconfigure'
+}
+finally { $script:SebConfigDir = $i3Saved; Remove-Item -LiteralPath $i3 -Recurse -Force -ErrorAction SilentlyContinue }
+
 # ---- after everything: a real log line still lands in the suite's folder, not the install's --------
 # A marker unique to this run, so lines another process writes to the real log cannot confuse it.
 $sentinel = 'seb-suite-sentinel-' + [Guid]::NewGuid().ToString('N')

@@ -1146,9 +1146,14 @@ class RestoreWindow
         return b;
     }
 
-    // Whether an unencrypted source is refused: only while encryption is switched ON, the
-    // same test the engine applies (a key kept after turning it off refuses nothing).
-    internal static bool RefusesUnencrypted(BackupStatus s) { return s.EncryptBackups; }
+    // Whether an unencrypted source is refused - the same test the engine applies: encryption
+    // switched on, or a key held and the setting never written (a rebuilt server). Explicitly
+    // turned off with the key kept refuses nothing.
+    internal static bool RefusesUnencrypted(BackupStatus s)
+    {
+        if (s.EncryptBackups) { return true; }
+        return !s.EncryptBackupsSet && !string.IsNullOrEmpty(s.ActiveKeyId);
+    }
 
     // Whether this host runs point-in-time (Full) mode, from the public summary. Read once
     // per window: it only picks which explanation to show, never what the restore does.
