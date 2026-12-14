@@ -3574,6 +3574,54 @@ try {
 }
 finally { $script:SebConfigDir = $m3Saved; Remove-Item -LiteralPath $m3 -Recurse -Force -ErrorAction SilentlyContinue }
 
+# ---- M4: two restore tests at once must not collide on the scratch database and folder -----------
+$m4 = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-m4-' + [Guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Path $m4 -Force)
+$m4Table = ${function:Invoke-SebSqlTable}; $m4Non = ${function:Invoke-SebSqlNonQuery}; $m4Cat = ${function:Get-SebPointCatalogue}
+$m4Saved = $script:SebConfigDir
+$m4Runspace = [runspacefactory]::CreateRunspace(); $m4Runspace.ThreadOptions = 'ReuseThread'; $m4Runspace.Open()
+function Invoke-M4Holder([string]$Code) { $p = [powershell]::Create(); $p.Runspace = $m4Runspace; try { return $p.AddScript($Code).Invoke() } finally { $p.Dispose() } }
+try {
+  $script:SebConfigDir = $m4
+  $script:m4Sql = 0
+  ${function:Invoke-SebSqlTable} = { param($Connection, $Sql) $script:m4Sql++; return @() }
+  ${function:Invoke-SebSqlNonQuery} = { param($Connection, $Sql) $script:m4Sql++ }
+  ${function:Get-SebPointCatalogue} = { param($Connection, $Root, $HostName, $InstanceLabel, $Database, $Established, $AllowUnencrypted, $ExcludedCount) return @() }
+  $m4Cfg = [pscustomobject]@{ StagingPath = (Join-Path $m4 'stage'); SharePath = $m4; InstanceName = 'I'; SqlServiceAccount = '' }
+  $m4Work = Join-Path $m4 'stage\restore-test'; [void](New-Item -ItemType Directory -Path $m4Work -Force)
+  Set-Content -LiteralPath (Join-Path $m4Work 'in-use.mdf') -Value 'x'
+
+  Assert ([bool](Invoke-M4Holder '$script:m = New-Object System.Threading.Mutex($false, "Global\SqlExpressBackup-RestoreTest"); $script:m.WaitOne(0)')[0]) 'another run holds the restore-test lock'
+  $r = Invoke-SebRestoreTest -Connection $null -Config $m4Cfg -Database 'APPDB' -LockWaitSeconds 0
+  Assert ($r.Result -eq 'busy') "a second run stands down ($($r.Result): $($r.Message))"
+  Assert ($script:m4Sql -eq 0 -and (Test-Path -LiteralPath (Join-Path $m4Work 'in-use.mdf'))) 'without touching the running test''s database or files'
+  Save-SebRestoreTestResult -Config $m4Cfg -Result $r
+  Assert (-not (Test-Path -LiteralPath (Get-SebStatePath))) 'and records nothing, so no alert is raised or cleared'
+  Assert (@(Get-SebRestoreTestConditions -Result $r).Count -eq 0) 'a stood-down run is not a condition'
+  Invoke-M4Holder '$script:m.ReleaseMutex(); $script:m.Dispose()' | Out-Null
+
+  $r = Invoke-SebRestoreTest -Connection $null -Config $m4Cfg -Database 'APPDB' -LockWaitSeconds 0
+  Assert ($r.Result -eq 'failed' -and $script:m4Sql -gt 0) "once it is free the test runs ($($r.Result))"
+  Assert ([bool](Invoke-M4Holder '$n = New-Object System.Threading.Mutex($false, "Global\SqlExpressBackup-RestoreTest"); $got = $n.WaitOne(0); if ($got) { $n.ReleaseMutex() }; $n.Dispose(); $got')[0]) 'and releases the lock afterwards'
+
+  # The scheduled test runs as SYSTEM: a lock this account may not open is a lock somebody holds.
+  $m4Sec = New-Object System.Security.AccessControl.MutexSecurity
+  $m4Sec.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), 'FullControl', 'Allow')))
+  $m4New = $false
+  $m4Foreign = New-Object System.Threading.Mutex($false, 'Global\SqlExpressBackup-RestoreTest', [ref]$m4New, $m4Sec)
+  try {
+    $r = Invoke-SebRestoreTest -Connection $null -Config $m4Cfg -Database 'APPDB' -LockWaitSeconds 0
+    Assert ($r.Result -eq 'busy') "another account's lock is not side-stepped through a session-local one ($($r.Result))"
+  }
+  finally { $m4Foreign.Dispose() }
+}
+finally {
+  $m4Runspace.Dispose()
+  $script:SebConfigDir = $m4Saved
+  ${function:Invoke-SebSqlTable} = $m4Table; ${function:Invoke-SebSqlNonQuery} = $m4Non; ${function:Get-SebPointCatalogue} = $m4Cat
+  Remove-Item -LiteralPath $m4 -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # ---- after everything: a real log line still lands in the suite's folder, not the install's --------
 # A marker unique to this run, so lines another process writes to the real log cannot confuse it.
 $sentinel = 'seb-suite-sentinel-' + [Guid]::NewGuid().ToString('N')

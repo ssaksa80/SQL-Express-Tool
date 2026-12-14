@@ -3718,12 +3718,22 @@ function Get-SebMutex {
   # operator does not. Fall back rather than refuse to run by hand.
   # -WaitSeconds: the data pass waits out a short log pass instead of losing its whole
   # interval (at boot the two tasks fire together); the 15-minute log pass keeps 0.
-  param([int]$WaitSeconds = 0, [string]$Name = 'SqlExpressBackup')
+  # -Shared: for a lock held across accounts (SYSTEM's scheduled run and an administrator's own). It is created
+  # open to both, and one this account may not open counts as held - never side-stepped through Local\.
+  param([int]$WaitSeconds = 0, [string]$Name = 'SqlExpressBackup', [switch]$Shared)
+  $security = $null
+  if ($Shared) {
+    $security = New-Object System.Security.AccessControl.MutexSecurity
+    foreach ($sid in @('S-1-5-18', 'S-1-5-32-544', [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)) {
+      $security.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier($sid)), 'FullControl', 'Allow')))
+    }
+  }
   foreach ($prefix in @('Global\', 'Local\')) {
     $mutex = $null
     try {
       $created = $false
-      $mutex = New-Object System.Threading.Mutex($true, ($prefix + $Name), [ref]$created)
+      if ($null -ne $security) { $mutex = New-Object System.Threading.Mutex($true, ($prefix + $Name), [ref]$created, $security) }
+      else { $mutex = New-Object System.Threading.Mutex($true, ($prefix + $Name), [ref]$created) }
       if (-not $created) {
         $held = $mutex.WaitOne([TimeSpan]::FromSeconds($WaitSeconds))
         if (-not $held) { $mutex.Dispose(); return $null }
@@ -3738,6 +3748,8 @@ function Get-SebMutex {
       return $mutex
     }
     catch {
+      $denied = ($_.Exception -is [System.UnauthorizedAccessException]) -or ($_.Exception.InnerException -is [System.UnauthorizedAccessException])
+      if ($Shared -and $denied) { return $null }
       continue
     }
   }
@@ -5925,8 +5937,25 @@ function Remove-SebRestoreTestDatabase {
   Invoke-SebSqlNonQuery -Connection $Connection -Sql ("IF DB_ID({0}) IS NOT NULL DROP DATABASE {1}" -f $lit, $q)
 }
 
-# Impure. Test one database. Never throws: every outcome is a result.
+# Impure. Test one database, one test at a time: the scratch database name and work folder are fixed, so two
+# runs would destroy each other's and report a restore failure that is not one. A second run waits, then stands
+# down with Result 'busy', which is neither recorded nor alerted.
 function Invoke-SebRestoreTest {
+  param($Connection, $Config, [string]$Database, [int]$LockWaitSeconds = 300)
+  $lock = Get-SebMutex -Name 'SqlExpressBackup-RestoreTest' -WaitSeconds $LockWaitSeconds -Shared
+  if ($null -eq $lock) {
+    Write-SebLog ('restore test of {0}: another restore test is already running - this one is standing down' -f $Database) 'WARN'
+    return [pscustomobject]@{ Database = $Database; Result = 'busy'; Message = 'another restore test is already running'; LastUtc = (Get-Date).ToUniversalTime().ToString('o'); DurationSeconds = 0; Steps = 0; RecoveredToUtc = '' }
+  }
+  try { return (Invoke-SebRestoreTestLocked -Connection $Connection -Config $Config -Database $Database) }
+  finally {
+    try { $lock.ReleaseMutex() } catch { }
+    $lock.Dispose()
+  }
+}
+
+# The test itself. Only Invoke-SebRestoreTest calls this. Never throws.
+function Invoke-SebRestoreTestLocked {
   param($Connection, $Config, [string]$Database)
   $started = (Get-Date).ToUniversalTime()
   $watch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -6014,6 +6043,7 @@ function Get-SebRestoreTestCandidates {
 # Record a result in state (next to the others) and hand it to alerting.
 function Save-SebRestoreTestResult {
   param($Config, $Result)
+  if ($Result.Result -eq 'busy') { return }   # nothing was tested: keep the last real result and its alert
   $state = Read-SebState
   $tests = [ordered]@{}
   if ($state.PSObject.Properties['RestoreTests'] -and $null -ne $state.RestoreTests) {
@@ -6924,7 +6954,7 @@ try {
             Ok = ($testResult.Result -eq 'ok'); Database = $testResult.Database; Result = $testResult.Result; Message = $testResult.Message
             Steps = $testResult.Steps; RecoveredToUtc = $testResult.RecoveredToUtc; DurationSeconds = $testResult.DurationSeconds
           } -Compress)
-        if ($testResult.Result -eq 'skipped') { $exitCode = 1 } elseif ($testResult.Result -ne 'ok') { $exitCode = 2 }
+        if ($testResult.Result -eq 'skipped' -or $testResult.Result -eq 'busy') { $exitCode = 1 } elseif ($testResult.Result -ne 'ok') { $exitCode = 2 }
       }
       finally {
         if ($null -ne $connection) { $connection.Dispose() }
