@@ -267,7 +267,9 @@ function Get-SebSafeName {
   param([string]$Name)
   if ([string]::IsNullOrWhiteSpace($Name)) { return '_' }
   $safe = $Name -replace '[\\/:*?"<>|]', '_'
-  $safe = $safe.Trim().TrimEnd('.')
+  # Windows drops trailing dots AND spaces, in any order ('a. .'), so trim both until nothing changes - or the
+  # name asked for is not the folder that exists, and not the one the encryption context is checked against.
+  do { $length = $safe.Length; $safe = $safe.Trim().TrimEnd('.') } while ($safe.Length -ne $length)
   if ([string]::IsNullOrWhiteSpace($safe)) { return '_' }
   return $safe
 }

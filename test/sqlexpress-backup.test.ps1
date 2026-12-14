@@ -3508,6 +3508,27 @@ Assert ((Get-M1Refusal 'APPDB' 'appdb') -eq 'ADMITTED') 'case still does not mat
 Assert ((Get-M1Refusal 'd' 'd' 'Strasse.bak' ('C:\none\' + $m1Sharp + '.bak.enc')) -like '*renamed*') 'the file name is compared the same way'
 Assert ((Get-M1Refusal 'd' 'd' 'X.BAK') -eq 'ADMITTED') 'and is still case-insensitive'
 
+# ---- M2: a safe name is what Windows actually stores, so the folder and the bound context agree ----
+$m2 = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-m2-' + [Guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Path $m2 -Force)
+try {
+  foreach ($case in @(@('sales .', 'sales'), @('a. .', 'a'), @('b . . ', 'b'), @('c...', 'c'), @('. .', '_'), @('..', '_'), @('keep.me here', 'keep.me here'))) {
+    $safe = Get-SebSafeName $case[0]
+    Assert ($safe -ceq $case[1]) "safe name of '$($case[0])' is '$($case[1])' (got '$safe')"
+    Assert ((Get-SebSafeName $safe) -ceq $safe) "  and is stable ('$safe')"
+  }
+  # The real symptom: the copy into the database's folder, under the name the pass builds for it.
+  $m2Path = Get-SebBackupPath -Root $m2 -HostName 'H' -InstanceLabel 'I' -Database 'sales .' -Kind 'hourly'
+  [void](New-Item -ItemType Directory -Path $m2Path -Force)
+  $m2Leaf = Split-Path -Leaf (Split-Path -Parent $m2Path)
+  $onDisk = @(Get-ChildItem -LiteralPath (Join-Path $m2 'H\I') -Directory)[0].Name
+  Assert ($onDisk -ceq $m2Leaf -and $onDisk -ceq (Get-SebSafeName 'sales .')) "the folder on disk carries exactly the safe name ('$onDisk' / '$m2Leaf')"
+  $m2File = Join-Path $m2Path (Get-SebFileName -Database 'sales .' -Stamp (Get-Date) -Extension 'bak')
+  Set-Content -LiteralPath $m2File -Value 'x'
+  Assert ((Resolve-SebExpectedFromPath -Path $m2File -SharePath $m2).Db -ceq (Get-SebSafeName 'sales .')) 'and a file in it resolves to the slot the context is bound to'
+}
+finally { Remove-Item -LiteralPath $m2 -Recurse -Force -ErrorAction SilentlyContinue }
+
 # ---- after everything: a real log line still lands in the suite's folder, not the install's --------
 # A marker unique to this run, so lines another process writes to the real log cannot confuse it.
 $sentinel = 'seb-suite-sentinel-' + [Guid]::NewGuid().ToString('N')
