@@ -139,4 +139,26 @@ $t = Get-WindowTexts '{"ActiveKeyId":"abcd0000abcd0000","EncryptBackups":false}'
 Assert ($t -like '*| Encrypt new backups |*' -and $t -notlike '*| Turn encryption off |*' -and $t -notlike '*| Stop encrypting new backups |*') "off: only turn on ($t)"
 $t = Get-WindowTexts '{}'
 Assert ($t -notlike '*| Encrypt new backups |*' -and $t -notlike '*| Turn encryption off |*') "no key: no toggle ($t)"
+
+# ---- a restore test that stood down is not a failed restore test ---------------------------------
+$modern = @($asm.GetTypes() | Where-Object { $_.Name -eq 'ModernView' })[0]
+$finish = $modern.GetMethod('RestoreTestFinish', $all)
+Assert ($null -ne $finish -and $finish.IsStatic) 'ModernView has the testable result line'
+function Get-Finish([string]$Result, [string]$Db = 'APPDB', [string]$Message = 'why') {
+  $p = [object[]]@($Result, $Db, $Message, $null)
+  $text = [string]$finish.Invoke($null, $p)
+  return [pscustomobject]@{ Ok = [bool]$p[3]; Text = $text }
+}
+$f = Get-Finish 'busy'
+Assert ($f.Ok -and $f.Text -like '*already running*' -and $f.Text -notlike '*FAILED*') "busy is shown as already running ($($f.Text))"
+$f = Get-Finish 'ok'
+Assert ($f.Ok -and $f.Text -like '*passed*APPDB*') "passed ($($f.Text))"
+$f = Get-Finish 'skipped'
+Assert (-not $f.Ok -and $f.Text -like '*skipped*why*') "skipped ($($f.Text))"
+$f = Get-Finish 'nothing to test' ''
+Assert ($f.Ok -and $f.Text -like '*Nothing to test*') "nothing to test ($($f.Text))"
+$f = Get-Finish 'failed'
+Assert (-not $f.Ok -and $f.Text -like '*FAILED*APPDB*') "failed ($($f.Text))"
+$f = Get-Finish '' ''
+Assert (-not $f.Ok -and $f.Text -like '*FAILED*') "no result at all is a failure ($($f.Text))"
 Write-Host 'ALL PASS'

@@ -3619,6 +3619,7 @@ try {
   Assert ([bool](Invoke-M4Holder '$script:m = New-Object System.Threading.Mutex($false, "Global\SqlExpressBackup-RestoreTest"); $script:m.WaitOne(0)')[0]) 'another run holds the restore-test lock'
   $r = Invoke-SebRestoreTest -Connection $null -Config $m4Cfg -Database 'APPDB' -LockWaitSeconds 0
   Assert ($r.Result -eq 'busy') "a second run stands down ($($r.Result): $($r.Message))"
+  Assert (Select-String -Path (Join-Path $m4 'logs\backup-*.log') -Pattern '\[WARN\] restore test of APPDB: another restore test is already running' -Quiet) 'and says so with a WARN in the log'
   Assert ($script:m4Sql -eq 0 -and (Test-Path -LiteralPath (Join-Path $m4Work 'in-use.mdf'))) 'without touching the running test''s database or files'
   Save-SebRestoreTestResult -Config $m4Cfg -Result $r
   Assert (-not (Test-Path -LiteralPath (Get-SebStatePath))) 'and records nothing, so no alert is raised or cleared'
