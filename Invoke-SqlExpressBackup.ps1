@@ -267,11 +267,16 @@ function Get-SebSafeName {
   param([string]$Name)
   if ([string]::IsNullOrWhiteSpace($Name)) { return '_' }
   $safe = $Name -replace '[\\/:*?"<>|]', '_'
-  # Windows drops trailing dots AND spaces, in any order ('a. .'), so trim both until nothing changes - or the
-  # name asked for is not the folder that exists, and not the one the encryption context is checked against.
+  $safe = $safe.Trim().TrimEnd('.')
+  if ([string]::IsNullOrWhiteSpace($safe)) { return '_' }
+  # Every name that reached the share comes out of the two lines above, and keeps that folder. One that still
+  # ends in a space or a control character ('sales .') never did: Windows will not hold it.
+  if ([int]$safe[$safe.Length - 1] -gt 32) { return $safe }
+  # Trim dots and spaces until nothing changes, and add part of a hash of the real name, or 'sales .' would
+  # land in the folder of 'sales' and the two databases' backups would mix.
   do { $length = $safe.Length; $safe = $safe.Trim().TrimEnd('.') } while ($safe.Length -ne $length)
   if ([string]::IsNullOrWhiteSpace($safe)) { return '_' }
-  return $safe
+  return ($safe + '-' + (Get-SebSha256Hex ([System.Text.Encoding]::UTF8.GetBytes($Name))).Substring(0, 8))
 }
 
 function Get-SebQuotedName {

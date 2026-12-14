@@ -3508,24 +3508,39 @@ Assert ((Get-M1Refusal 'APPDB' 'appdb') -eq 'ADMITTED') 'case still does not mat
 Assert ((Get-M1Refusal 'd' 'd' 'Strasse.bak' ('C:\none\' + $m1Sharp + '.bak.enc')) -like '*renamed*') 'the file name is compared the same way'
 Assert ((Get-M1Refusal 'd' 'd' 'X.BAK') -eq 'ADMITTED') 'and is still case-insensitive'
 
-# ---- M2: a safe name is what Windows actually stores, so the folder and the bound context agree ----
+# ---- M2: a safe name is what Windows actually stores, and two databases do not share it -----------------
 $m2 = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-m2-' + [Guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $m2 -Force)
 try {
-  foreach ($case in @(@('sales .', 'sales'), @('a. .', 'a'), @('b . . ', 'b'), @('c...', 'c'), @('. .', '_'), @('..', '_'), @('keep.me here', 'keep.me here'))) {
+  function Get-M2Suffix([string]$Name) { return '-' + (Get-SebSha256Hex ([System.Text.Encoding]::UTF8.GetBytes($Name))).Substring(0, 8) }
+  # Names that already reached the share keep the folder they have: no history moves.
+  $nbsp = 'x' + [char]0x00A0
+  foreach ($case in @(@('sales', 'sales'), @('sales.', 'sales'), @('sales ', 'sales'), @('sales. ', 'sales'), @(' sales', 'sales'), @('c...', 'c'), @('keep.me here', 'keep.me here'), @(($nbsp + '.'), $nbsp), @('. .', '_'), @('..', '_'), @('   ', '_'))) {
     $safe = Get-SebSafeName $case[0]
-    Assert ($safe -ceq $case[1]) "safe name of '$($case[0])' is '$($case[1])' (got '$safe')"
+    Assert ($safe -ceq $case[1]) "safe name of '$($case[0])' stays '$($case[1])' (got '$safe')"
+  }
+  # Names that never reached it (they came out ending in a space or a control character) get their own folder.
+  $never = @(@('sales .', 'sales'), @('sales . .', 'sales'), @('a. .', 'a'), @('b . . ', 'b'), @(('t' + [char]9 + '.'), 't'))
+  foreach ($case in $never) {
+    $safe = Get-SebSafeName $case[0]
+    Assert ($safe -ceq ($case[1] + (Get-M2Suffix $case[0]))) "safe name of '$($case[0])' is '$($case[1])' plus a hash of the real name (got '$safe')"
     Assert ((Get-SebSafeName $safe) -ceq $safe) "  and is stable ('$safe')"
   }
-  # The real symptom: the copy into the database's folder, under the name the pass builds for it.
-  $m2Path = Get-SebBackupPath -Root $m2 -HostName 'H' -InstanceLabel 'I' -Database 'sales .' -Kind 'hourly'
-  [void](New-Item -ItemType Directory -Path $m2Path -Force)
-  $m2Leaf = Split-Path -Leaf (Split-Path -Parent $m2Path)
-  $onDisk = @(Get-ChildItem -LiteralPath (Join-Path $m2 'H\I') -Directory)[0].Name
-  Assert ($onDisk -ceq $m2Leaf -and $onDisk -ceq (Get-SebSafeName 'sales .')) "the folder on disk carries exactly the safe name ('$onDisk' / '$m2Leaf')"
-  $m2File = Join-Path $m2Path (Get-SebFileName -Database 'sales .' -Stamp (Get-Date) -Extension 'bak')
-  Set-Content -LiteralPath $m2File -Value 'x'
-  Assert ((Resolve-SebExpectedFromPath -Path $m2File -SharePath $m2).Db -ceq (Get-SebSafeName 'sales .')) 'and a file in it resolves to the slot the context is bound to'
+  Assert ((Get-SebSafeName 'sales .') -cne (Get-SebSafeName 'sales . .')) 'two such names differ from each other too'
+  # The real symptom, and the collision: each database's folder and file, under the names the pass builds.
+  $m2Stamp = Get-Date
+  $m2Paths = @{}
+  foreach ($db in @('sales', 'sales .')) {
+    $dir = Get-SebBackupPath -Root $m2 -HostName 'H' -InstanceLabel 'I' -Database $db -Kind 'hourly'
+    [void](New-Item -ItemType Directory -Path $dir -Force)
+    $m2Paths[$db] = Join-Path $dir (Get-SebFileName -Database $db -Stamp $m2Stamp -Extension 'bak')
+    Set-Content -LiteralPath $m2Paths[$db] -Value $db
+  }
+  $onDisk = @(Get-ChildItem -LiteralPath (Join-Path $m2 'H\I') -Directory | ForEach-Object { $_.Name })
+  Assert ($onDisk.Count -eq 2 -and ($onDisk -ccontains 'sales') -and ($onDisk -ccontains (Get-SebSafeName 'sales .'))) "'sales .' and 'sales' get separate folders, named exactly ($($onDisk -join ', '))"
+  Assert ((Split-Path -Leaf $m2Paths['sales']) -cne (Split-Path -Leaf $m2Paths['sales .'])) 'and separate file names'
+  Assert ((Get-Content -LiteralPath $m2Paths['sales']) -eq 'sales') 'so neither overwrites the other'
+  Assert ((Resolve-SebExpectedFromPath -Path $m2Paths['sales .'] -SharePath $m2).Db -ceq (Get-SebSafeName 'sales .')) 'and a file resolves to the slot the context is bound to'
 }
 finally { Remove-Item -LiteralPath $m2 -Recurse -Force -ErrorAction SilentlyContinue }
 
