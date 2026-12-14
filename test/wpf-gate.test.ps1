@@ -111,4 +111,32 @@ try {
   Assert ((Get-Marks $off 'C:\x\a.bak') -eq '0/0') 'and nothing is marked while the gate is off'
 }
 finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+# ---- the encryption window: a gate that is on only because a key was imported can be turned off there ----
+@($asm.GetTypes() | Where-Object { $_.Name -eq 'Theme' })[0].GetMethod('Apply', $all).Invoke($null, $null)
+$enc = @($asm.GetTypes() | Where-Object { $_.Name -eq 'EncryptionWindow' })[0]
+$byKey = $enc.GetMethod('RefusedByImportedKeyOnly', $all)
+Assert ($null -ne $byKey -and $byKey.IsStatic) 'EncryptionWindow has the testable predicate'
+function Test-ByKey([string]$Json) { return [bool]$byKey.Invoke($null, [object[]]@($parse.Invoke($null, [object[]]@($Json)))) }
+Assert (Test-ByKey '{"ActiveKeyId":"abcd0000abcd0000"}') 'a key and no setting: on only because of the key'
+Assert (-not (Test-ByKey '{"ActiveKeyId":"abcd0000abcd0000","EncryptBackups":true}')) 'switched on: not'
+Assert (-not (Test-ByKey '{"ActiveKeyId":"abcd0000abcd0000","EncryptBackups":false}')) 'switched off: not'
+Assert (-not (Test-ByKey '{}')) 'no key: not'
+function Get-WindowTexts([string]$Json) {
+  $w = [Activator]::CreateInstance($enc, $true)
+  $root0 = $enc.GetMethod('BuildRoot', $all).Invoke($w, $null)
+  $render = $enc.GetMethod('RenderState', $all)
+  if ($null -eq $render) { return 'no RenderState' }
+  $render.Invoke($w, [object[]]@($parse.Invoke($null, [object[]]@($Json))))
+  return (@(Get-Texts $root0) -join ' | ')
+}
+$t = Get-WindowTexts '{"ActiveKeyId":"abcd0000abcd0000"}'
+Assert ($t -like '*| Encrypt new backups |*' -and $t -like '*| Turn encryption off |*') "imported key only: both turn on and turn off are offered ($t)"
+Assert ($t -like '*New backups are NOT encrypted*' -and $t -like '*refuses*unencrypted*' -and $t -notlike '*so encrypted backups still restore*') 'and the status says what is true there'
+$t = Get-WindowTexts '{"ActiveKeyId":"abcd0000abcd0000","EncryptBackups":true}'
+Assert ($t -like '*| Stop encrypting new backups |*' -and $t -notlike '*| Encrypt new backups |*' -and $t -notlike '*| Turn encryption off |*') "on: only turn off ($t)"
+$t = Get-WindowTexts '{"ActiveKeyId":"abcd0000abcd0000","EncryptBackups":false}'
+Assert ($t -like '*| Encrypt new backups |*' -and $t -notlike '*| Turn encryption off |*' -and $t -notlike '*| Stop encrypting new backups |*') "off: only turn on ($t)"
+$t = Get-WindowTexts '{}'
+Assert ($t -notlike '*| Encrypt new backups |*' -and $t -notlike '*| Turn encryption off |*') "no key: no toggle ($t)"
 Write-Host 'ALL PASS'

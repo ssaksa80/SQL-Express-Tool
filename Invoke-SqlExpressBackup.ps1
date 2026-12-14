@@ -4903,9 +4903,10 @@ function Invoke-SebSetup {
   $finalConfig = Merge-SebPreservedConfig -New $newConfig -Previous $previousConfig
   # A key imported before this server had a config is still its key: recording it keeps plaintext refused.
   if (Set-SebActiveKeyIfNone -Config $finalConfig -Escrows @(Get-SebLocalKeyEscrows)) {
-    Write-SebLog ('recorded the encryption key {0} this server already holds; -Reschedule -EncryptBackups On or Off decides whether new backups are encrypted' -f $finalConfig.ActiveKeyId) 'WARN'
+    Write-SebLog ('recorded the encryption key {0} this server already holds' -f $finalConfig.ActiveKeyId)
   }
   Write-SebConfig $finalConfig
+  Write-SebImportedKeyGateWarning -Config $finalConfig
 
   Write-Host ''
   Write-Host ('Setup complete. Config in {0}' -f $script:SebConfigDir)
@@ -5317,6 +5318,17 @@ function Test-SebRefuseUnencrypted {
   $m = Get-SebEncryptionMarker $Context
   if ($m.Encrypt) { return $true }
   return (-not $m.Set -and $m.KeyId -ne '')
+}
+
+# A key and no EncryptBackups setting turns the refusal on while backups stay plaintext. Nothing else would
+# say so, so the key import and -Setup do, with the way out for both kinds of server. $null = no config yet.
+function Write-SebImportedKeyGateWarning {
+  param($Config)
+  if ($null -ne $Config) {
+    $m = Get-SebEncryptionMarker $Config
+    if ($m.Set -or $m.KeyId -eq '') { return }
+  }
+  Write-SebLog ('this server holds an imported backup key and encryption has not been switched on or off here: new backups are NOT encrypted, yet restore refuses unencrypted backups, its own included. Rebuilding after a disaster: run -Reschedule -EncryptBackups On. To keep backing up unencrypted and restore those as before: run -Reschedule -EncryptBackups Off.') 'WARN'
 }
 
 # The restore context carries EncryptBackups as $null when it was never written, so the gate can tell.
@@ -6959,6 +6971,7 @@ try {
     if ($null -ne $cfgFinal) { Write-SebPublicSummary -Config $cfgFinal -State (Read-SebState) }
     Write-SebLog ('imported encryption key(s): {0}' -f ($imported -join ', '))
     foreach ($x in $failed) { Write-SebLog ('not imported - {0}' -f $x) 'WARN' }
+    Write-SebImportedKeyGateWarning -Config $cfgFinal
     Write-Host (ConvertTo-Json @{ Ok = $true; Imported = @($imported); NotImported = @($failed) } -Compress)
   }
   elseif ($TestRestore) {

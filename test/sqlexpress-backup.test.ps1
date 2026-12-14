@@ -3695,10 +3695,17 @@ $script:SebEventSource = 'seb-suite-no-source'
   $newer = New-F2Escrow '2026-02-01T00:00:00.0000000Z'
   $older = New-F2Escrow '2026-01-01T00:00:00.0000000Z'
   $f2Cfg = Join-Path $f2 'cfg'   # does not exist yet: a rebuilt server, key first
+  # A key alone turns the plaintext refusal on: the import and -Setup must say so, and say how to undo it.
+  function Test-F2Warned([string]$Output) {
+    $flat = $Output -replace '\s+', ' '
+    return ($flat -like '*`[WARN`]*not encrypted*' -and $flat -like '*-Reschedule -EncryptBackups Off*' -and $flat -like '*-Reschedule -EncryptBackups On*')
+  }
   foreach ($e in @($newer, $older)) { $o = Import-F2 $f2Cfg $e.Path; Assert ($o -like '*"Ok":true*') "a key imports before -Setup ($($o.Trim()))" }
+  Assert (Test-F2Warned $o) "an import with no config yet warns what the key will do ($($o.Trim()))"
   Assert (Test-Path -LiteralPath (Join-Path $f2Cfg (Get-SebEscrowName $newer.Id))) 'and its escrow is kept locally'
   $o = Setup-F2 $f2Cfg
   Assert ($o -like '*Setup complete*') "setup runs ($($o.Trim()))"
+  Assert (Test-F2Warned $o) "and so does the -Setup that adopts the key ($($o.Trim()))"
   $c = Read-F2 $f2Cfg 'config.json'
   Assert ($c.ActiveKeyId -eq $newer.Id) "setup adopts the newest imported key (got '$($c.ActiveKeyId)')"
   Assert (-not $c.PSObject.Properties['EncryptBackups']) 'and leaves EncryptBackups unset'
@@ -3711,6 +3718,23 @@ $script:SebEventSource = 'seb-suite-no-source'
   $f2Plain = Join-Path $f2 'cfg-plain'
   $o = Setup-F2 $f2Plain
   Assert ($o -like '*Setup complete*' -and -not (Read-F2 $f2Plain 'config.json').PSObject.Properties['ActiveKeyId'] -and -not (Read-F2 $f2Plain 'public.json').PSObject.Properties['ActiveKeyId']) "a never-encrypted server gets no key id ($($o.Trim()))"
+
+  Assert (-not (Test-F2Warned $o)) 'and no warning'
+
+  # a server that backs up in plaintext imports a key: the gate comes on, and it is told
+  $o = Import-F2 $f2Plain $older.Path
+  Assert (Test-F2Warned $o) "importing on a plaintext server warns that its own backups are now refused ($($o.Trim()))"
+  $o = Import-F2 $f2Plain $older.Path
+  Assert (Test-F2Warned $o) 'and again while the gate stays on only because of the key'
+  foreach ($setting in @($true, $false)) {
+    $j = Read-F2 $f2Plain 'config.json'
+    Add-Member -InputObject $j -NotePropertyName EncryptBackups -NotePropertyValue $setting -Force
+    $j | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $f2Plain 'config.json') -Encoding ASCII
+    $o = Import-F2 $f2Plain $older.Path
+    Assert ($o -like '*"Ok":true*' -and -not (Test-F2Warned $o)) "with EncryptBackups $setting there is nothing to warn about"
+  }
+  Remove-Item -LiteralPath $f2Plain -Recurse -Force
+  [void](Setup-F2 $f2Plain)
 
   # an escrow file that was never imported (its key is not in the keyring) is not a key this server holds
   Copy-Item -LiteralPath (New-F2Escrow '2026-03-01T00:00:00.0000000Z').Path -Destination $f2Plain

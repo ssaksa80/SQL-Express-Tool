@@ -1,7 +1,7 @@
 // The Encryption window - backups on the share become unreadable to anyone without the key.
 // It drives the engine's key jobs, each as one elevated step:
 //   set up (or rotate) a key   -SetupEncryption   passphrase in, recovery key out ONCE
-//   turn on/off for new backups -Reschedule -EncryptBackups On|Off
+//   turn on/off for new backups -Reschedule -EncryptBackups On|Off (both offered after an import)
 //   import a key                -ImportEncryptionKey   (a rebuilt server: passphrase or recovery key)
 //
 // The passphrase / recovery key typed here go to the elevated job in a DPAPI-CurrentUser file
@@ -25,7 +25,8 @@ class EncryptionWindow
     Window win;
     BackupStatus cur;
     PasswordBox pass1, pass2, importBox;
-    Border setupBtn, toggleBtn, importBtn;
+    Border setupBtn, toggleBtn, offBtn, importBtn;
+    StackPanel statusHost, toggleHost;   // what depends on the current settings, redrawn after a change
     Border revealCard;
     TextBlock revealText;
     CheckBox storedBox;
@@ -68,14 +69,8 @@ class EncryptionWindow
         sp.Children.Add(Wrap(Ui.Text("SQL Server Express cannot encrypt a backup, so the tool does: every new backup is encrypted (AES-256, tamper-checked) before it goes to the share. Anyone who can read the share sees only ciphertext. Needs administrator.", 12.5, Theme.Ink3), 6, 12));
 
         Border status = Ui.Card(); status.Margin = new Thickness(0, 0, 0, 12);
-        StackPanel st = new StackPanel();
-        string line;
-        System.Windows.Media.SolidColorBrush color;
-        if (cur.EncryptBackups && hasKey) { line = "On - new backups are encrypted with key " + cur.ActiveKeyId + "."; color = Theme.Ok; }
-        else if (hasKey) { line = "Off for new backups. Key " + cur.ActiveKeyId + " is kept, so encrypted backups still restore."; color = Theme.Warn; }
-        else { line = "Off - backups on the share are readable by anyone who can open them."; color = Theme.Ink2; }
-        st.Children.Add(Wrap(Ui.Text(line, 13, color, FontWeights.SemiBold), 0, 0));
-        status.Child = st; sp.Children.Add(status);
+        statusHost = new StackPanel();
+        status.Child = statusHost; sp.Children.Add(status);
 
         // The one-time recovery key, hidden until a setup returns it.
         revealCard = Ui.Card(); revealCard.Margin = new Thickness(0, 0, 0, 14);
@@ -112,16 +107,9 @@ class EncryptionWindow
         setupBtn.HorizontalAlignment = HorizontalAlignment.Left; setupBtn.Margin = new Thickness(0, 8, 0, 4);
         sp.Children.Add(setupBtn);
 
-        if (hasKey)
-        {
-            sp.Children.Add(Section(cur.EncryptBackups ? "Turn off" : "Turn back on"));
-            sp.Children.Add(Hint(cur.EncryptBackups
-                ? "New backups go to the share unencrypted again. Keys are kept, so everything already encrypted still restores."
-                : "New backups are encrypted again with key " + cur.ActiveKeyId + "."));
-            toggleBtn = cur.EncryptBackups ? Ui.DangerButton("Stop encrypting new backups", Toggle) : Ui.PrimaryButton("Encrypt new backups", Toggle);
-            toggleBtn.HorizontalAlignment = HorizontalAlignment.Left; toggleBtn.Margin = new Thickness(0, 4, 0, 4);
-            sp.Children.Add(toggleBtn);
-        }
+        toggleHost = new StackPanel();
+        sp.Children.Add(toggleHost);
+        RenderState(cur);
 
         sp.Children.Add(Section("Import a key (a rebuilt server)"));
         sp.Children.Add(Hint("On a server rebuilt after a loss: set up backups to the same share first, then enter the passphrase or the recovery key. The key copy is read from the share, and this server can restore the old backups."));
@@ -142,6 +130,54 @@ class EncryptionWindow
 
         sv.Content = sp;
         return sv;
+    }
+
+    // The restore gate is on only because a key was imported: new backups are plaintext, plaintext restores
+    // are refused. Either direction is then a real choice (a rebuilt server wants on; a server that merely
+    // imported a key wants off).
+    internal static bool RefusedByImportedKeyOnly(BackupStatus s)
+    {
+        return !s.EncryptBackups && !s.EncryptBackupsSet && !string.IsNullOrEmpty(s.ActiveKeyId);
+    }
+
+    // The status line and the on/off buttons for these settings.
+    internal void RenderState(BackupStatus s)
+    {
+        cur = s;
+        bool hasKey = cur.ActiveKeyId.Length > 0;
+        bool byImport = RefusedByImportedKeyOnly(cur);
+
+        string line;
+        System.Windows.Media.SolidColorBrush color;
+        if (cur.EncryptBackups && hasKey) { line = "On - new backups are encrypted with key " + cur.ActiveKeyId + "."; color = Theme.Ok; }
+        else if (byImport) { line = "New backups are NOT encrypted, but because key " + cur.ActiveKeyId + " was imported, restore refuses unencrypted backups - this server's own included. Turn encryption on or off below."; color = Theme.Warn; }
+        else if (hasKey) { line = "Off for new backups. Key " + cur.ActiveKeyId + " is kept, so encrypted backups still restore."; color = Theme.Warn; }
+        else { line = "Off - backups on the share are readable by anyone who can open them."; color = Theme.Ink2; }
+        statusHost.Children.Clear();
+        statusHost.Children.Add(Wrap(Ui.Text(line, 13, color, FontWeights.SemiBold), 0, 0));
+
+        toggleHost.Children.Clear();
+        toggleBtn = null; offBtn = null;
+        if (!hasKey) { return; }
+        toggleHost.Children.Add(Section(byImport ? "Turn on or off" : (cur.EncryptBackups ? "Turn off" : "Turn back on")));
+        if (cur.EncryptBackups)
+        {
+            toggleHost.Children.Add(Hint("New backups go to the share unencrypted again. Keys are kept, so everything already encrypted still restores."));
+            toggleBtn = ToggleButton(Ui.DangerButton("Stop encrypting new backups", delegate { Toggle(false); }));
+            return;
+        }
+        toggleHost.Children.Add(Hint(byImport
+            ? "Rebuilding this server after a loss: encrypt new backups. Keeping it unencrypted: turn encryption off, and its plain backups restore as before. Keys are kept either way."
+            : "New backups are encrypted again with key " + cur.ActiveKeyId + "."));
+        toggleBtn = ToggleButton(Ui.PrimaryButton("Encrypt new backups", delegate { Toggle(true); }));
+        if (byImport) { offBtn = ToggleButton(Ui.GhostButton("Turn encryption off", delegate { Toggle(false); })); }
+    }
+
+    Border ToggleButton(Border b)
+    {
+        b.HorizontalAlignment = HorizontalAlignment.Left; b.Margin = new Thickness(0, 4, 0, 4);
+        toggleHost.Children.Add(b);
+        return b;
     }
 
     // ---- actions ----------------------------------------------------------------------
@@ -198,17 +234,16 @@ class EncryptionWindow
             });
     }
 
-    void Toggle()
+    void Toggle(bool turnOn)
     {
         if (busy) { return; }
-        bool turnOn = !cur.EncryptBackups;
         Dictionary<string, object> d = new Dictionary<string, object>();
         d["EncryptBackups"] = turnOn;
         string json = Path.Combine(Path.GetTempPath(), "seb-resched-" + Guid.NewGuid().ToString("N") + ".json");
         try { File.WriteAllText(json, new JavaScriptSerializer().Serialize(d)); }
         catch (Exception ex) { Flash("Could not write the setting: " + ex.Message); return; }
         RunJob("--reschedule \"" + json + "\"", turnOn ? "Turning encryption on" : "Turning encryption off", null,
-            delegate(bool ok) { AlertsWindow.DeleteQuietly(json); if (ok && onDone != null) { onDone(); } });
+            delegate(bool ok) { AlertsWindow.DeleteQuietly(json); if (ok) { RenderState(Engine.ReadStatus()); if (onDone != null) { onDone(); } } });
     }
 
     void Import()
@@ -227,7 +262,7 @@ class EncryptionWindow
         try { file = AlertsWindow.WriteSecretsFile(secrets); }
         catch (Exception ex) { Flash("Could not prepare the key for hand-off: " + ex.Message); return; }
         RunJob("--import-encryption-key \"" + file + "\"", "Importing the key", null,
-            delegate(bool ok) { AlertsWindow.DeleteQuietly(file); importBox.Clear(); if (ok && onDone != null) { onDone(); } });
+            delegate(bool ok) { AlertsWindow.DeleteQuietly(file); importBox.Clear(); if (ok) { RenderState(Engine.ReadStatus()); if (onDone != null) { onDone(); } } });
     }
 
     // One elevated job. Lines carrying the recovery key never reach the log pane - the key
@@ -263,7 +298,7 @@ class EncryptionWindow
 
     void Enable(bool on)
     {
-        foreach (Border b in new Border[] { setupBtn, toggleBtn, importBtn })
+        foreach (Border b in new Border[] { setupBtn, toggleBtn, offBtn, importBtn })
         {
             if (b == null) { continue; }
             b.IsHitTestVisible = on; b.Opacity = on ? 1.0 : 0.5;
