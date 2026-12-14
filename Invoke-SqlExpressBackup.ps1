@@ -965,7 +965,8 @@ function Assert-SebEncContext {
   catch { throw ('{0} carries no readable backup context ({1}) and was not restored' -f $leaf, $_.Exception.Message) }
   if ($null -ne $Expected) {
     foreach ($k in @('Host', 'Instance', 'Db')) {
-      if ($Expected.ContainsKey($k) -and ([string]$ctx[$k]) -ine ([string]$Expected[$k])) {
+      # Ordinal: -ine is culture-sensitive (sharp-s equals ss, a soft hyphen is ignored).
+      if ($Expected.ContainsKey($k) -and -not [string]::Equals([string]$ctx[$k], [string]$Expected[$k], [System.StringComparison]::OrdinalIgnoreCase)) {
         throw ('{0} was taken from {1} {2} but sits in {3} {4} - it was moved or substituted, and was not restored' -f $leaf, $k, $ctx[$k], $k, $Expected[$k])
       }
     }
@@ -976,7 +977,7 @@ function Assert-SebEncContext {
   $plain = $leaf
   if ($plain -like '*.enc') { $plain = $plain.Substring(0, $plain.Length - 4) }
   if ($plain -like '*.zip') { $plain = $plain.Substring(0, $plain.Length - 4) }
-  if ($plain -ine $ctx.PlainName) {
+  if (-not [string]::Equals($plain, [string]$ctx.PlainName, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw ('{0} was written as {1} but has been renamed - it was not restored' -f $leaf, $ctx.PlainName)
   }
   if ($ctx.Sidecar -ne '-') {

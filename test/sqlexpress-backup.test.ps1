@@ -3493,6 +3493,21 @@ Assert ((Get-SebSqlLiteral $p1Name) -ceq ("N'" + $p1Name + "'")) 'a SQL literal 
 Assert ((Get-SebSqlLiteral "o'brien") -ceq "N'o''brien'") 'and still escapes quotes'
 Assert ((Get-SebRecoveryModelSql -Database $p1Name).Contains("name = N'" + $p1Name + "'")) 'the recovery-model query asks for the Unicode name'
 
+# ---- M1: the context is compared by code point, not by the culture's idea of equal ----
+# -ine treats sharp-s as ss and ignores a soft hyphen, so two different databases could pass for each other.
+$m1Sharp = 'Stra' + [char]0x00DF + 'e'
+$m1Soft = 'pay' + [char]0x00AD + 'roll'
+function Get-M1Refusal([string]$CtxDb, [string]$SlotDb, [string]$CtxName = 'x.bak', [string]$File = 'C:\none\x.bak.enc') {
+  $bytes = [Text.Encoding]::UTF8.GetBytes((Get-SebEncContextLine @{ Host = 'H'; Instance = 'I'; Db = $CtxDb; PlainName = $CtxName; SidecarHash = '-' }))
+  try { Assert-SebEncContext -Source $File -ContextBytes $bytes -Expected @{ Host = 'H'; Instance = 'I'; Db = $SlotDb } } catch { return [string]$_.Exception.Message }
+  return 'ADMITTED'
+}
+Assert ((Get-M1Refusal 'Strasse' $m1Sharp) -like '*moved or substituted*') 'sharp-s and ss are different databases'
+Assert ((Get-M1Refusal 'payroll' $m1Soft) -like '*moved or substituted*') 'a soft hyphen makes a different database'
+Assert ((Get-M1Refusal 'APPDB' 'appdb') -eq 'ADMITTED') 'case still does not matter'
+Assert ((Get-M1Refusal 'd' 'd' 'Strasse.bak' ('C:\none\' + $m1Sharp + '.bak.enc')) -like '*renamed*') 'the file name is compared the same way'
+Assert ((Get-M1Refusal 'd' 'd' 'X.BAK') -eq 'ADMITTED') 'and is still case-insensitive'
+
 # ---- after everything: a real log line still lands in the suite's folder, not the install's --------
 # A marker unique to this run, so lines another process writes to the real log cannot confuse it.
 $sentinel = 'seb-suite-sentinel-' + [Guid]::NewGuid().ToString('N')
