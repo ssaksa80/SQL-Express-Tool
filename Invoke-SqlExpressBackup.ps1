@@ -6854,13 +6854,15 @@ try {
     }
     $ring = @{}
     try { $ring = Read-SebKeyring } catch { }
-    $imported = @(); $failed = @()
+    $imported = @(); $failed = @(); $opened = @()
     foreach ($f in $files) {
-      $escrow = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
       try {
+        # Parsed inside the try: the share is writable by others, and one junk file must not abort the import.
+        $escrow = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
         $key = Open-SebEscrowEither -Escrow $escrow -Passphrase $passphrase -RecoveryKey $recoveryText
         $ring[[string]$escrow.KeyId] = $key
         $imported += [string]$escrow.KeyId
+        $opened += $escrow
         # Keep the escrow locally too, so this server re-publishes it like one it made - and locked down
         # like the one -SetupEncryption writes. It is the copy that is locked, never the one it came from.
         $localEscrow = Join-Path $script:SebConfigDir (Get-SebEscrowName ([string]$escrow.KeyId))
@@ -6875,7 +6877,7 @@ try {
     try { $cfgNow = Read-SebConfig } catch { }
     if ($null -ne $cfgNow -and (-not $cfgNow.PSObject.Properties['ActiveKeyId'] -or [string]$cfgNow.ActiveKeyId -eq '')) {
       # A rebuilt server: carry on with the newest imported key for new backups.
-      $newest = @($files | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $imported -contains [string]$_.KeyId } | Sort-Object CreatedUtc)[-1]
+      $newest = @($opened | Sort-Object CreatedUtc)[-1]
       Add-Member -InputObject $cfgNow -MemberType NoteProperty -Name 'ActiveKeyId' -Value ([string]$newest.KeyId) -Force
       Write-SebConfig -Config $cfgNow
     }

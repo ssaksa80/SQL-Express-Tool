@@ -3529,6 +3529,51 @@ try {
 }
 finally { Remove-Item -LiteralPath $m2 -Recurse -Force -ErrorAction SilentlyContinue }
 
+# ---- M3: one junk file on the share must not abort a disaster-recovery key import ---------------
+# Drives the real -ImportEncryptionKey handler in a child process, from a copy of the engine whose only
+# changes are the two things an unelevated suite cannot do (elevation check, SYSTEM-only ACL).
+$m3 = Join-Path ([System.IO.Path]::GetTempPath()) ('seb-m3-' + [Guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Path $m3 -Force)
+$m3Saved = $script:SebConfigDir
+try {
+  $m3Stubs = "function Assert-SebElevated { param(`$Mode) }`r`nfunction Set-SebSecretAcl { param(`$Path) }`r`n`$script:SebEventSource = 'seb-suite-no-source'`r`n"
+  $m3Marker = 'if ($DotSourceOnly) { return }'
+  $m3Text = [System.IO.File]::ReadAllText($script)
+  Assert ($m3Text.Contains($m3Marker)) 'the engine copy has its injection point'
+  $m3Engine = Join-Path $m3 'engine.ps1'
+  [System.IO.File]::WriteAllText($m3Engine, $m3Text.Replace($m3Marker, $m3Stubs + $m3Marker), [System.Text.Encoding]::ASCII)
+
+  $m3Cfg = Join-Path $m3 'cfg'; [void](New-Item -ItemType Directory -Path $m3Cfg)
+  $m3Share = Join-Path $m3 'share'
+  $m3Escrows = Join-Path (Join-Path $m3Share (Get-SebSafeName $env:COMPUTERNAME)) 'I'
+  [void](New-Item -ItemType Directory -Path $m3Escrows -Force)
+  @{ SharePath = $m3Share; InstanceName = 'I' } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $m3Cfg 'config.json') -Encoding ASCII
+  $m3Pass = 'a long enough passphrase'
+  $m3Ids = @()
+  foreach ($created in @('2026-01-01T00:00:00.0000000Z', '2026-02-01T00:00:00.0000000Z')) {
+    $dek = New-SebRandomBytes 32
+    $esc = New-SebEscrow -DataKey $dek -Passphrase $m3Pass -RecoveryKey (New-SebRandomBytes 32) -Iterations 2000 -InstanceLabel 'I'
+    $esc.CreatedUtc = $created
+    $m3Ids += [string]$esc.KeyId
+    $esc | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $m3Escrows (Get-SebEscrowName $esc.KeyId)) -Encoding ASCII
+  }
+  Set-Content -LiteralPath (Join-Path $m3Escrows 'encryption-key-0000000000000000.json') -Value 'garbage{' -Encoding ASCII
+  Add-Type -AssemblyName System.Security
+  $m3Secrets = Join-Path $m3 'secrets.bin'
+  [System.IO.File]::WriteAllText($m3Secrets, [Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Protect([System.Text.Encoding]::UTF8.GetBytes((@{ Passphrase = $m3Pass } | ConvertTo-Json -Compress)), $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)))
+  $m3Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $m3Engine -ConfigDir $m3Cfg -ImportEncryptionKey -EncryptionSecretsFile $m3Secrets 2>&1 | Out-String)
+  $m3Json = @($m3Out -split "`r?`n" | Where-Object { $_.StartsWith('{') }) | Select-Object -Last 1
+  Assert ($null -ne $m3Json) "the import finishes despite a junk escrow file ($($m3Out.Trim()))"
+  $m3Result = $m3Json | ConvertFrom-Json
+  Assert (@($m3Result.Imported).Count -eq 2) 'both good keys are imported'
+  Assert ((@($m3Result.NotImported) -join ';') -like '*encryption-key-0000000000000000.json*') 'and the junk file is named as not imported'
+  $script:SebConfigDir = $m3Cfg
+  $m3After = Read-SebConfig
+  Assert ($m3After.ActiveKeyId -eq $m3Ids[1]) 'the newest imported key becomes the active one'
+  Assert (-not $m3After.PSObject.Properties['EncryptBackups']) 'and EncryptBackups is left unset, so plaintext stays refused'
+}
+finally { $script:SebConfigDir = $m3Saved; Remove-Item -LiteralPath $m3 -Recurse -Force -ErrorAction SilentlyContinue }
+
 # ---- after everything: a real log line still lands in the suite's folder, not the install's --------
 # A marker unique to this run, so lines another process writes to the real log cannot confuse it.
 $sentinel = 'seb-suite-sentinel-' + [Guid]::NewGuid().ToString('N')
