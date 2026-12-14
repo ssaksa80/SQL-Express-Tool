@@ -277,9 +277,11 @@ function Get-SebQuotedName {
   return '[' + ($Name -replace '\]', ']]') + ']'
 }
 
+# Always a Unicode (N'') literal: without it SQL converts the text to the instance's code page, and a name
+# outside that page silently matches nothing.
 function Get-SebSqlLiteral {
   param([string]$Text)
-  return "'" + ($Text -replace "'", "''") + "'"
+  return "N'" + ($Text -replace "'", "''") + "'"
 }
 
 # Which databases are worth backing up, given sys.databases-shaped rows.

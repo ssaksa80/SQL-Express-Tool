@@ -147,7 +147,7 @@ Assert ($path -eq '\\fs\sqlbackups\APPSRV1\SQLEXPRESS\APPDB\hourly') "share path
 $path = Get-SebBackupPath -Root 'C:\b' -HostName 'H' -InstanceLabel 'MSSQLSERVER' -Database 'we:ird/name' -Kind 'daily'
 Assert ($path -eq 'C:\b\H\MSSQLSERVER\we_ird_name\daily') "a database name holding path characters is sanitised (got '$path')"
 Assert ((Get-SebQuotedName 'we]ird') -eq '[we]]ird]') 'a bracket in a database name is escaped for T-SQL, not left to break the statement'
-Assert ((Get-SebSqlLiteral "o'brien") -eq "'o''brien'") 'a quote in a path is escaped for T-SQL'
+Assert ((Get-SebSqlLiteral "o'brien") -eq "N'o''brien'") 'a quote in a path is escaped for T-SQL'
 
 # ---- 5. instance discovery, with no SQL Server needed ----------------------------
 $fakeRegistry = {
@@ -499,7 +499,7 @@ Assert ((Get-SebMachineAccount -Domain '' -Computer 'HOST1') -eq 'HOST1$') 'no d
 Assert ((Get-SebUncPath -HostName 'HOST1' -ShareName 'SqlBackups') -eq '\\HOST1\SqlBackups') 'the UNC path is composed from host and share'
 
 $probeSql = Get-SebLoginProbeSql -LoginName "NT AUTHORITY\SYSTEM"
-Assert ($probeSql -match "'NT AUTHORITY\\SYSTEM'") 'the login probe quotes the login name as a literal'
+Assert ($probeSql -match "N'NT AUTHORITY\\SYSTEM'") 'the login probe quotes the login name as a literal'
 Assert ((Get-SebLoginProbeSql -LoginName "o'brien") -match "'o''brien'") 'a quote in a login name is escaped, not left to break the query'
 
 $verdict = Test-SebLoginUsable -Rows @() -LoginName 'NT AUTHORITY\SYSTEM'
@@ -746,8 +746,8 @@ $files = @(
 
 $mv = @(Get-SebRestoreMoveClauses -Files $files -TargetName 'Target' -DataDir 'D:\data' -LogDir 'L:\logs')
 Assert ($mv.Count -eq 2) "one MOVE per file in the backup set (got $($mv.Count))"
-Assert ($mv[0] -eq "MOVE 'db' TO 'D:\data\Target.mdf'") "the data file goes to the data folder (got '$($mv[0])')"
-Assert ($mv[1] -eq "MOVE 'db_log' TO 'L:\logs\Target_log.ldf'") "and the log file goes to the LOG folder, which is the whole point of two folders (got '$($mv[1])')"
+Assert ($mv[0] -eq "MOVE N'db' TO N'D:\data\Target.mdf'") "the data file goes to the data folder (got '$($mv[0])')"
+Assert ($mv[1] -eq "MOVE N'db_log' TO N'L:\logs\Target_log.ldf'") "and the log file goes to the LOG folder, which is the whole point of two folders (got '$($mv[1])')"
 
 # Secondary data files must not collide with the primary. Naming them all <target>.mdf
 # would make RESTORE overwrite the first with the second and lose half the database.
@@ -764,7 +764,7 @@ Assert ($mv3[1] -match '_1\.ndf') "the second data file becomes an .ndf rather t
 # One folder supplied means both go there - the common case, and it must not produce
 # an empty path for the log.
 $one = @(Get-SebRestoreMoveClauses -Files $files -TargetName 'T' -DataDir 'D:\only' -LogDir '')
-Assert ($one[1] -eq "MOVE 'db_log' TO 'D:\only\T_log.ldf'") "an empty log folder falls back to the data folder (got '$($one[1])')"
+Assert ($one[1] -eq "MOVE N'db_log' TO N'D:\only\T_log.ldf'") "an empty log folder falls back to the data folder (got '$($one[1])')"
 
 $sql = Get-SebRestoreSql -Path 'C:\b\x.bak' -TargetName 'Target' -Files $files -DataDir 'D:\d' -LogDir 'D:\d'
 Assert ($sql -match '^RESTORE DATABASE \[Target\] FROM DISK') "the statement restores to the requested name (got '$($sql.Substring(0, [Math]::Min(60, $sql.Length)))')"
@@ -875,7 +875,7 @@ Assert (Test-SebNeedsRecoveryFull -Model 'BULK_LOGGED') 'a BULK_LOGGED database 
 Assert ((Get-SebRecoveryModelFromRows -Rows @()) -eq 'FULL') 'no row reads as already-FULL - nothing to ALTER'
 Assert ((Get-SebRecoveryModelFromRows -Rows @([pscustomobject]@{ m = [System.DBNull]::Value })) -eq 'FULL') 'an unreadable model (offline/inaccessible db) reads as already-FULL, not as needing a change'
 Assert ((Get-SebRecoveryModelFromRows -Rows @([pscustomobject]@{ m = 'SIMPLE' })) -eq 'SIMPLE') 'a readable model passes through unchanged'
-Assert ((Get-SebRecoveryModelSql -Database 'APPDB') -match "WHERE name = 'APPDB'") 'the model query literal-escapes the database name'
+Assert ((Get-SebRecoveryModelSql -Database 'APPDB') -match "WHERE name = N'APPDB'") 'the model query literal-escapes the database name'
 
 # ---- A4. the SQL InfoMessage handler is unsubscribed on every exit path -------------
 # Regression for a delegate leak. The progress handler was subscribed once up front but
@@ -1147,7 +1147,7 @@ Assert ($sqlL -match 'NORECOVERY') 'a non-final log step is WITH NORECOVERY'
 
 $sLogR = [pscustomobject]@{ Kind='log'; File='D:\s\L2.trn'; Recovery=$true; StopAt=[datetime]'2026-09-04 10:30:00' }
 $sqlLR = Get-SebRestoreStepSql -Step $sLogR -RestoreAs 'RestoreDemo'
-Assert ($sqlLR -match "STOPAT = '2026-09-04T10:30:00'") 'the final log step carries STOPAT = the target time (ISO 8601)'
+Assert ($sqlLR -match "STOPAT = N'2026-09-04T10:30:00'") 'the final log step carries STOPAT = the target time (ISO 8601)'
 Assert ($sqlLR -match 'RECOVERY' -and $sqlLR -notmatch 'NORECOVERY') 'the final log step recovers the database'
 
 Assert ((Get-Command Invoke-SebRestoreToPoint -ErrorAction SilentlyContinue) -ne $null) 'Invoke-SebRestoreToPoint is defined'
@@ -1547,10 +1547,10 @@ try {
   # the SourceFile override drives the FROM DISK path while the step keeps its real .File
   $step = [pscustomobject]@{ Kind = 'full'; File = 'C:\share\APPDB_20260905-090000.bak.zip' }
   $sqlOverride = Get-SebRestoreStepSql -Step $step -RestoreAs 'APPDB_R' -Replace $true -MoveClauses @() -SourceFile 'C:\stg\APPDB_20260905-090000.bak'
-  Assert ($sqlOverride -like "*FROM DISK = 'C:\stg\APPDB_20260905-090000.bak'*") '-SourceFile overrides the FROM DISK path'
+  Assert ($sqlOverride -like "*FROM DISK = N'C:\stg\APPDB_20260905-090000.bak'*") '-SourceFile overrides the FROM DISK path'
   Assert ($sqlOverride -notlike '*.zip*') 'the override SQL never references the .zip'
   $sqlPlain = Get-SebRestoreStepSql -Step ([pscustomobject]@{ Kind = 'log'; File = 'C:\share\APPDB.trn'; Recovery = $false }) -RestoreAs 'APPDB_R'
-  Assert ($sqlPlain -like "*FROM DISK = 'C:\share\APPDB.trn'*") 'positive control: with no -SourceFile the step file is used (unchanged)'
+  Assert ($sqlPlain -like "*FROM DISK = N'C:\share\APPDB.trn'*") 'positive control: with no -SourceFile the step file is used (unchanged)'
 }
 finally { Remove-Item -LiteralPath $tmpR -Recurse -Force -ErrorAction SilentlyContinue }
 
@@ -1674,7 +1674,7 @@ try {
   Assert ($n -eq 'AppDb_20260904-103000.trn') "the file-name stamp is Gregorian under th-TH (got $n)"
   [System.Threading.Thread]::CurrentThread.CurrentCulture = New-Object System.Globalization.CultureInfo 'fi-FI'
   $sql = Get-SebRestoreStepSql -Step ([pscustomobject]@{ Kind = 'log'; File = 'C:\s\a.trn'; Recovery = $true; StopAt = (Get-Date -Year 2026 -Month 9 -Day 4 -Hour 10 -Minute 30 -Second 0) }) -RestoreAs 'A_R'
-  Assert ($sql -like "*STOPAT = '2026-09-04T10:30:00'*") "STOPAT keeps ':' separators under fi-FI (got: $sql)"
+  Assert ($sql -like "*STOPAT = N'2026-09-04T10:30:00'*") "STOPAT keeps ':' separators under fi-FI (got: $sql)"
 }
 finally { [System.Threading.Thread]::CurrentThread.CurrentCulture = $savedCulture }
 
@@ -3484,6 +3484,14 @@ try {
   Assert (-not $i3Merged.PSObject.Properties['EncryptBackups']) 'and so does a -Setup reconfigure'
 }
 finally { $script:SebConfigDir = $i3Saved; Remove-Item -LiteralPath $i3 -Recurse -Force -ErrorAction SilentlyContinue }
+
+# ---- P1: a name outside the server's code page must survive the trip into T-SQL ----
+# Without N'' the text is converted to the instance code page, the name matches no row, and Full mode took
+# no log backups for that database while reporting success.
+$p1Name = 'db_' + [char]0x00DC + 'n' + [char]0x00EF + '_' + [char]0x65E5 + [char]0x672C   # no single code page holds all of these
+Assert ((Get-SebSqlLiteral $p1Name) -ceq ("N'" + $p1Name + "'")) 'a SQL literal is a Unicode (N) literal'
+Assert ((Get-SebSqlLiteral "o'brien") -ceq "N'o''brien'") 'and still escapes quotes'
+Assert ((Get-SebRecoveryModelSql -Database $p1Name).Contains("name = N'" + $p1Name + "'")) 'the recovery-model query asks for the Unicode name'
 
 # ---- after everything: a real log line still lands in the suite's folder, not the install's --------
 # A marker unique to this run, so lines another process writes to the real log cannot confuse it.
