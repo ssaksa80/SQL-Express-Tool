@@ -200,21 +200,22 @@ encrypted backup needs an elevated console, because the keys are readable only b
 administrators. The design is in
 [docs/superpowers/specs/2026-09-25-backup-encryption-design.md](docs/superpowers/specs/2026-09-25-backup-encryption-design.md).
 
-**Behaviour change: plaintext restore sources are refused once encryption is established.**
-Once encryption has been switched on (or a key was ever made) on an instance, a plain `.bak`
+**Behaviour change: plaintext restore sources are refused while encryption is on.**
+While encryption is switched on for an instance, a plain `.bak`
 or `.bak.zip` in the restore window is treated as a possible downgrade or substitution: it
 is left out of the restore list and the restore plan (with a WARN naming each file), and
 `-RestoreInspect`, `-RestoreVerify` and `-RestoreRun` refuse it. Pass
 `-AllowUnencryptedSource` to a restore mode to use such a file anyway (for example to restore
 backups taken before encryption was turned on). Retention, scheduling and `-Status` still see
-every file. Both the older and the current encrypted formats are accepted, so a mixed chain
+every file. Turning encryption off (the key is kept) admits plaintext sources again. Both the older and the current encrypted formats are accepted, so a mixed chain
 during the upgrade is fine.
 
-*Known limitation:* once established, an encrypted file that carries no positional binding
+*Known limitation:* an encrypted file that carries no positional binding
 (a first-generation `.enc`, or one written before binding existed) still restores, with a
 warning. Its integrity MAC still rejects tampering, but nothing ties it to the slot it sits in,
 so someone with write access to the share could place such a file there. These age out through
-retention; they are not refused because that would break legitimate mixed chains.
+retention; they are not refused because that would break legitimate mixed chains. An encrypted
+file moved elsewhere under the share, outside its backup folders, is always refused.
 
 ## Immutable offsite copy
 

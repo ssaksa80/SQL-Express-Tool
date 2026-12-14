@@ -3286,4 +3286,48 @@ try {
   Assert (-not $stale.Error -and $stale.Note -like '*3 plaintext backup set(s) were excluded*') 'restore test: a usable plan with exclusions carries a note naming the count'
 }
 finally { Remove-Item -LiteralPath $i2Root -Recurse -Force -ErrorAction SilentlyContinue }
+
+# --- polish: the refusal says what the gate actually is, and a pre-verified chain warns once ---
+$plRoot = Join-Path $env:TEMP ('seb-polish-' + [Guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Path $plRoot -Force)
+$realLog = ${function:Write-SebLog}
+try {
+  $script:polishLog = @()
+  ${function:Write-SebLog} = { param([string]$Message, [string]$Level = 'INFO') $script:polishLog += ('{0}|{1}' -f $Level, $Message) }
+  $plBare = Join-Path $plRoot 'APPDB_20261029-120000.bak'
+  [IO.File]::WriteAllBytes($plBare, [byte[]](1..64))
+
+  foreach ($resolver in @(
+      { Resolve-SebRestoreSource -File $plBare -StagingDir (Join-Path $plRoot 'st') -Established $true },
+      { Get-SebRestoreSource -Connection $null -File $plBare -Established $true })) {
+    $msg = ''; try { [void](& $resolver) } catch { $msg = $_.Exception.Message }
+    Assert ($msg -like '*encryption is on for this instance*' -and $msg -notlike '*established*') "the plaintext refusal says encryption is on ($msg)"
+  }
+  $msg = ''; try { Invoke-SebRestoreSteps -Connection $null -Steps @([pscustomobject]@{ Kind = 'full'; File = $plBare }) -RestoreAs 'Scratch' -DataDir $plRoot -LogDir $plRoot -WorkDir $plRoot -Established $true } catch { $msg = $_.Exception.Message }
+  Assert ($msg -like '*encryption is on for this instance*' -and $msg -notlike '*established*') "the chain pre-check refusal says the same ($msg)"
+
+  $script:polishLog = @()
+  [void](Get-SebRestoreCatalogue -Root $plRoot -Established $true -AllowUnencrypted $false)
+  $excl = @($script:polishLog | Where-Object { $_ -like 'WARN|excluding*' })
+  Assert ($excl.Count -eq 1 -and $excl[0] -like '*encryption is on*' -and $excl[0] -notlike '*established*') "the restore-list exclusion warning says encryption is on ($($excl -join ';'))"
+
+  $plKey = New-SebRandomBytes 32
+  $plRing = @{ (Get-SebKeyId $plKey) = $plKey }
+  $noCtx = Join-Path $plRoot 'noctx.bak.enc'
+  Protect-SebFile -Source $plBare -Destination $noCtx -Key $plKey
+  $loneCtx = Join-Path $plRoot 'lone.bak.enc'
+  $line = Get-SebEncContextLine @{ Host = 'H'; Instance = 'I'; Db = 'APPDB'; PlainName = 'lone.bak'; SidecarHash = '-' }
+  Protect-SebFile -Source $plBare -Destination $loneCtx -Key $plKey -Context ([Text.Encoding]::UTF8.GetBytes($line))
+  foreach ($case in @(@($noCtx, 'an empty-context file'), @($loneCtx, 'a lone file'))) {
+    $script:polishLog = @()
+    Unprotect-SebFile -Source $case[0] -Destination '' -Keyring $plRing -VerifyOnly
+    Assert (@($script:polishLog | Where-Object { $_ -like 'WARN|*' }).Count -eq 0) "$($case[1]): the pre-verify pass stays quiet"
+    Unprotect-SebFile -Source $case[0] -Destination ($case[0] + '.out') -Keyring $plRing
+    Assert (@($script:polishLog | Where-Object { $_ -like 'WARN|*' }).Count -eq 1) "$($case[1]): the restore itself warns exactly once"
+  }
+}
+finally {
+  ${function:Write-SebLog} = $realLog
+  Remove-Item -LiteralPath $plRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
 Write-Host 'ALL PASS'

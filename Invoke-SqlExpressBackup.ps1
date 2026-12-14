@@ -938,7 +938,7 @@ function Resolve-SebExpectedFromPath {
 # sits in (Host/Instance/Db) or $null when it has none (a lone file) - the name and the sidecar are
 # checked either way.
 function Assert-SebEncContext {
-  param([string]$Source, [byte[]]$ContextBytes, [hashtable]$Expected)
+  param([string]$Source, [byte[]]$ContextBytes, [hashtable]$Expected, [switch]$Quiet)
   $leaf = Split-Path -Leaf $Source
   $ctx = $null
   try { $ctx = ConvertFrom-SebEncContextLine -Line ([System.Text.Encoding]::UTF8.GetString($ContextBytes)) }
@@ -950,7 +950,7 @@ function Assert-SebEncContext {
       }
     }
   }
-  else {
+  elseif (-not $Quiet) {
     Write-SebLog ('{0}: positional binding not verified (the file is not in the share layout); checking its name and sidecar only' -f $leaf) 'WARN'
   }
   $plain = $leaf
@@ -1035,9 +1035,9 @@ function Unprotect-SebFile {
         if ($ctxReadLen -gt 0) {
           $ctxBytes = New-Object byte[] $ctxReadLen
           [void]$in.Read($ctxBytes, 0, $ctxBytes.Length)   # the stream is already positioned just after ctxLen
-          Assert-SebEncContext -Source $Source -ContextBytes $ctxBytes -Expected $Expected
+          Assert-SebEncContext -Source $Source -ContextBytes $ctxBytes -Expected $Expected -Quiet:$VerifyOnly
         }
-        else {
+        elseif (-not $VerifyOnly) {
           # An empty context (ctxLen 0) is a v2 file written before context binding was wired in. There is
           # nothing to check, and the length is MAC-covered so it cannot be forged down to zero. Restore it,
           # but say the binding was not verified - the same footing as a lone file with no slot.
@@ -3370,10 +3370,10 @@ function Get-SebEncRestoreExpected {
 # account RESTORE runs as) and is cleaned up by the caller after the restore.
 function Resolve-SebRestoreSource {
   param([string]$File, [string]$StagingDir, [hashtable]$Keyring, [string]$SharePath = '', [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false)
-  # Once encryption is established a plain or .zip source has no authentication at all: it could be
+  # While encryption is on a plain or .zip source has no authentication at all: it could be
   # a substituted file. Refuse it unless the operator says so (-AllowUnencryptedSource).
   if ($Established -and -not $AllowUnencryptedSource -and $File -notlike '*.enc') {
-    throw ('{0} is not encrypted, and encryption is established on this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $File))
+    throw ('{0} is not encrypted, and encryption is on for this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $File))
   }
   if ($File -notlike '*.zip' -and $File -notlike '*.enc') { return $File }
   if (-not (Test-Path -LiteralPath $StagingDir)) { [void](New-Item -ItemType Directory -Path $StagingDir -Force) }
@@ -3411,7 +3411,7 @@ function Resolve-SebRestoreSource {
 function Get-SebRestoreSource {
   param($Connection, [string]$File, [string]$SharePath = '', [bool]$Established = $false, [bool]$AllowUnencryptedSource = $false)
   if ($Established -and -not $AllowUnencryptedSource -and $File -notlike '*.enc') {
-    throw ('{0} is not encrypted, and encryption is established on this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $File))
+    throw ('{0} is not encrypted, and encryption is on for this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $File))
   }
   $dir = Join-Path $env:TEMP ('seb-restore-' + [Guid]::NewGuid().ToString('N'))
   if ($File -like '*.zip' -or $File -like '*.enc') {
@@ -5300,7 +5300,7 @@ function Get-SebRestoreCatalogue {
   # <root>\<host>\<instance>\<database>\<kind>\<db>_<stamp>.bak (or .bak.zip, compressed)
   foreach ($f in @(Get-ChildItem -LiteralPath $Root -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.bak(\.zip)?(\.enc)?$' })) {
     if ($Established -and -not $AllowUnencrypted -and $f.Name -notlike '*.enc') {
-      Write-SebLog ('excluding {0} from the restore set: not encrypted, and encryption is established (use -AllowUnencryptedSource to include it)' -f $f.Name) 'WARN'
+      Write-SebLog ('excluding {0} from the restore set: not encrypted, and encryption is on (use -AllowUnencryptedSource to include it)' -f $f.Name) 'WARN'
       continue
     }
     $kind = Split-Path -Leaf (Split-Path -Parent $f.FullName)
@@ -5531,9 +5531,9 @@ function Get-SebPointCatalogue {
     $dir = Get-SebBackupPath -Root $Root -HostName $HostName -InstanceLabel $InstanceLabel -Database $Database -Kind $folderKind
     foreach ($fact in @(Get-SebFolderFacts -Directory $dir)) {
       # Only the restore set is narrowed: a non-.enc file here is a downgrade/substitution risk once
-      # encryption is established. (.enc v1 and v2 both stay - a mixed chain is legitimate.)
+      # encryption is on. (.enc v1 and v2 both stay - a mixed chain is legitimate.)
       if ($Established -and -not $AllowUnencrypted -and $fact.FullName -notlike '*.enc') {
-        Write-SebLog ('excluding {0} from the restore set: not encrypted, and encryption is established (use -AllowUnencryptedSource to include it)' -f (Split-Path -Leaf $fact.FullName)) 'WARN'
+        Write-SebLog ('excluding {0} from the restore set: not encrypted, and encryption is on (use -AllowUnencryptedSource to include it)' -f (Split-Path -Leaf $fact.FullName)) 'WARN'
         if ($null -ne $ExcludedCount) { $ExcludedCount.Value = [int]$ExcludedCount.Value + 1 }
         continue
       }
@@ -5700,7 +5700,7 @@ function Invoke-SebRestoreSteps {
     foreach ($pre in @($plan.Steps)) {
       $preFile = [string]$pre.File
       if ($Established -and -not $AllowUnencryptedSource -and $preFile -notlike '*.enc') {
-        throw ('{0} is not encrypted, and encryption is established on this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $preFile))
+        throw ('{0} is not encrypted, and encryption is on for this instance - refusing an unauthenticated restore source. Pass -AllowUnencryptedSource to restore it anyway.' -f (Split-Path -Leaf $preFile))
       }
       if ($preFile -notlike '*.enc') { continue }
       if ($null -eq $preRing) {

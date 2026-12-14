@@ -740,9 +740,9 @@ class RestoreWindow
         if (logDirBox != null && logDirBox.Text.Trim().Length > 0) { args += " -RestoreLogDir " + Engine.QuoteArg(logDirBox.Text.Trim()); }
         if (closeConnBox != null && closeConnBox.IsChecked == true) { args += " -RestoreCloseConnections"; }
         if (restrictedBox != null && restrictedBox.IsChecked == true) { args += " -RestoreRestrictedUser"; }
-        // Once encryption is established, a plain backup cannot be authenticated: the engine
+        // While encryption is on, a plain backup cannot be authenticated: the engine
         // refuses it unless told otherwise, and the flag goes only on an explicit yes.
-        if (!IsEncrypted(current.Path) && EncryptionEstablished())
+        if (!IsEncrypted(current.Path) && RefusesUnencrypted(Engine.ReadStatus()))
         {
             MessageBoxResult c = MessageBox.Show(win, "This backup is not encrypted and cannot be verified. Restore anyway?",
                 "Unencrypted backup", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
@@ -1146,21 +1146,12 @@ class RestoreWindow
         return b;
     }
 
+    // Whether an unencrypted source is refused: only while encryption is switched ON, the
+    // same test the engine applies (a key kept after turning it off refuses nothing).
+    internal static bool RefusesUnencrypted(BackupStatus s) { return s.EncryptBackups; }
+
     // Whether this host runs point-in-time (Full) mode, from the public summary. Read once
     // per window: it only picks which explanation to show, never what the restore does.
-    // Whether encryption is established on this instance (switched on, or a key was ever
-    // made) - the same test the engine applies, read from the public summary.
-    bool? encEstablished;
-    bool EncryptionEstablished()
-    {
-        if (!encEstablished.HasValue)
-        {
-            BackupStatus s = Engine.ReadStatus();
-            encEstablished = s.EncryptBackups || s.ActiveKeyId.Length > 0;
-        }
-        return encEstablished.Value;
-    }
-
     bool? hostFullMode;
     bool HostIsFullMode()
     {
